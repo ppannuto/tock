@@ -530,10 +530,12 @@ mod miri_tests {
         assert_eq!(token.len(), 8);
 
         let front = token.split_off_front(3).unwrap();
-        front.with_bytes(|f| token.with_bytes(|t| {
-            assert_eq!(f, [0, 1, 2]);
-            assert_eq!(t, [3, 4, 5, 6, 7]);
-        }));
+        front.with_bytes(|f| {
+            token.with_bytes(|t| {
+                assert_eq!(f, [0, 1, 2]);
+                assert_eq!(t, [3, 4, 5, 6, 7]);
+            })
+        });
 
         // The front can travel (here: be borrowed elsewhere, then come back).
         let front = (|t: ReadOnlyFlashToken| t)(front);

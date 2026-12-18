@@ -142,7 +142,12 @@ impl ProcessBinary {
         // The parsed header stores offsets, not borrows, so the flash is only
         // borrowed while it is parsed and checked.
         let tbf_header = app_flash_region.with_bytes(|app_flash| {
-            Self::parse_and_check(app_flash, header_length, tbf_version, require_kernel_version)
+            Self::parse_and_check(
+                app_flash,
+                header_length,
+                tbf_version,
+                require_kernel_version,
+            )
         })?;
 
         Ok(Self {
@@ -189,7 +194,9 @@ impl ProcessBinary {
                     "Process not enabled flash={:#010X}-{:#010X} process={:?}",
                     app_flash.as_ptr() as usize,
                     app_flash.as_ptr() as usize + app_flash.len() - 1,
-                    tbf_header.get_package_name(app_flash).unwrap_or("(no name)")
+                    tbf_header
+                        .get_package_name(app_flash)
+                        .unwrap_or("(no name)")
                 );
             }
             return Err(ProcessBinaryError::NotEnabledProcess);
@@ -299,7 +306,8 @@ impl ProcessBinary {
         } else {
             self.footers_offset()
         };
-        self.flash.with_bytes(|tbf| f(tbf.get(start..).unwrap_or(&[])))
+        self.flash
+            .with_bytes(|tbf| f(tbf.get(start..).unwrap_or(&[])))
     }
 
     /// Move the token for the integrity region out of the binary, to hand to

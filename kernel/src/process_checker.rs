@@ -575,3 +575,207 @@ impl AppCredentialsPolicyClient<'static> for ProcessCheckerMachine {
         }
     }
 }
+
+#[cfg(test)]
+mod miri_tests {
+    use super::*;
+    use crate::process_binary::ProcessBinary;
+    use core::cell::UnsafeCell;
+    use core::mem::MaybeUninit;
+    extern crate std;
+    use std::boxed::Box;
+    use std::vec::Vec;
+
+    const BINARY_LEN: usize = 16;
+
+    /// Leak `b`, but keep it reachable from a static, so that Miri does not
+    /// report it.
+    fn leak<T: ?Sized>(b: Box<T>) -> &'static T {
+        struct Keep(#[allow(dead_code)] *const u8);
+        // SAFETY: Never dereferenced.
+        unsafe impl Send for Keep {}
+        static KEPT: std::sync::Mutex<Vec<Keep>> = std::sync::Mutex::new(Vec::new());
+        let r = Box::leak(b);
+        KEPT.lock()
+            .unwrap()
+            .push(Keep(core::ptr::from_ref(r).cast()));
+        r
+    }
+
+    /// Build a TBF: Program header, package name "hello", 16 bytes of binary
+    /// (byte `i` is `i`), and one SHA256 credentials footer whose data is 32
+    /// bytes of 0xC0..
+    fn tbf() -> (Vec<u8>, usize) {
+        let mut tlvs = Vec::new();
+        // Program header, filled in below.
+        tlvs.extend_from_slice(&9u16.to_le_bytes());
+        tlvs.extend_from_slice(&20u16.to_le_bytes());
+        let program_at = 16 + tlvs.len();
+        tlvs.extend_from_slice(&[0; 20]);
+        // Package name, padded to 4 bytes.
+        tlvs.extend_from_slice(&3u16.to_le_bytes());
+        tlvs.extend_from_slice(&5u16.to_le_bytes());
+        tlvs.extend_from_slice(b"hello\0\0\0");
+
+        let header_len = 16 + tlvs.len();
+        let binary_end = header_len + BINARY_LEN;
+        let total = binary_end + 4 + 4 + 32;
+
+        let mut tbf = Vec::new();
+        tbf.extend_from_slice(&2u16.to_le_bytes());
+        tbf.extend_from_slice(&(header_len as u16).to_le_bytes());
+        tbf.extend_from_slice(&(total as u32).to_le_bytes());
+        tbf.extend_from_slice(&1u32.to_le_bytes()); // enabled
+        tbf.extend_from_slice(&0u32.to_le_bytes()); // checksum
+        tbf.extend_from_slice(&tlvs);
+        tbf[program_at + 12..program_at + 16].copy_from_slice(&(binary_end as u32).to_le_bytes());
+        let mut checksum = 0u32;
+        for word in tbf.chunks(4) {
+            checksum ^= u32::from_le_bytes(word.try_into().unwrap());
+        }
+        tbf[12..16].copy_from_slice(&checksum.to_le_bytes());
+
+        tbf.extend((0..BINARY_LEN).map(|i| i as u8));
+        // Credentials footer: TLV type 128, format 3 (SHA256), 32 bytes.
+        tbf.extend_from_slice(&128u16.to_le_bytes());
+        tbf.extend_from_slice(&36u16.to_le_bytes());
+        tbf.extend_from_slice(&3u32.to_le_bytes());
+        tbf.extend((0..32).map(|i| 0xC0 + i as u8));
+        assert_eq!(tbf.len(), total);
+        (tbf, header_len)
+    }
+
+    fn binary() -> (ProcessBinary, usize) {
+        let (tbf, header_len) = tbf();
+        let cells: Vec<UnsafeCell<MaybeUninit<u8>>> = tbf
+            .into_iter()
+            .map(|b| UnsafeCell::new(MaybeUninit::new(b)))
+            .collect();
+        let cells: &'static [UnsafeCell<MaybeUninit<u8>>] = leak(cells.into_boxed_slice());
+        // SAFETY: Initialized above, and only reachable through this token.
+        let token = unsafe { ReadOnlyFlashToken::new(cells) };
+        let pb = ProcessBinary::create(token, header_len, 2, false)
+            .ok()
+            .unwrap();
+        (pb, header_len)
+    }
+
+    /// A policy that keeps the token until the test completes the check.
+    struct HoldingPolicy {
+        client: OptionalCell<&'static dyn AppCredentialsPolicyClient<'static>>,
+        held: OptionalCell<(TbfFooterV2Credentials, ReadOnlyFlashToken)>,
+    }
+
+    impl AppCredentialsPolicy<'static> for HoldingPolicy {
+        fn set_client(&self, client: &'static dyn AppCredentialsPolicyClient<'static>) {
+            self.client.set(client);
+        }
+        fn require_credentials(&self) -> bool {
+            true
+        }
+        fn check_credentials(
+            &self,
+            credentials: TbfFooterV2Credentials,
+            credential_data: &[u8],
+            integrity_region: ReadOnlyFlashToken,
+        ) -> Result<(), (ErrorCode, TbfFooterV2Credentials, ReadOnlyFlashToken)> {
+            assert_eq!(credential_data.len(), 32);
+            assert_eq!(credential_data[0], 0xC0);
+            assert_eq!(credential_data[31], 0xC0 + 31);
+            self.held.set((credentials, integrity_region));
+            Ok(())
+        }
+    }
+
+    struct Done(OptionalCell<(ProcessBinary, bool)>);
+
+    impl ProcessCheckerMachineClient for Done {
+        fn done(
+            &self,
+            process_binary: ProcessBinary,
+            result: Result<Option<AcceptedCredential>, ProcessCheckError>,
+        ) {
+            self.0.set((process_binary, matches!(result, Ok(Some(_)))));
+        }
+    }
+
+    #[test]
+    fn header_and_footers_borrow_through_token() {
+        let (pb, header_len) = binary();
+        pb.with_package_name(|name| assert_eq!(name, "hello"));
+        assert_eq!(pb.footers_offset(), header_len + BINARY_LEN);
+        pb.with_footers(|footers| assert_eq!(footers.len(), 40));
+    }
+
+    #[test]
+    fn integrity_region_moves_through_policy_and_back() {
+        let (pb, header_len) = binary();
+        let total = pb.flash.len();
+
+        let policy: &'static HoldingPolicy = leak(Box::new(HoldingPolicy {
+            client: OptionalCell::empty(),
+            held: OptionalCell::empty(),
+        }));
+        let machine: &'static ProcessCheckerMachine =
+            leak(Box::new(ProcessCheckerMachine::new(policy)));
+        let done: &'static Done = leak(Box::new(Done(OptionalCell::empty())));
+        policy.set_client(machine);
+        machine.set_client(done);
+
+        assert!(machine.check(pb).is_ok());
+
+        // The policy now owns the integrity region and can borrow it.
+        let (credentials, token) = policy.held.take().unwrap();
+        assert_eq!(token.len(), header_len + BINARY_LEN);
+        token.with_bytes(|bytes| {
+            assert_eq!(
+                bytes[header_len..],
+                core::array::from_fn::<u8, 16, _>(|i| i as u8)
+            );
+            // The credential says where its data is, relative to the TBF.
+            assert_eq!(credentials.data_span().offset(), bytes.len() + 8);
+        });
+        assert!(done.0.is_none());
+
+        // Pass: the machine gets the token back, looks for another footer,
+        // finds none, and reports that no credential was accepted.
+        machine.check_done(Ok(CheckResult::Pass), credentials, token);
+        let (pb, accepted) = done.0.take().unwrap();
+        assert!(!accepted);
+        assert!(policy.held.is_none());
+        assert_eq!(pb.flash.len(), total);
+        pb.with_package_name(|name| assert_eq!(name, "hello"));
+
+        // Check again, and accept this time.
+        assert!(machine.check(pb).is_ok());
+        let (credentials, token) = policy.held.take().unwrap();
+        machine.check_done(Ok(CheckResult::Accept(None)), credentials, token);
+        let (pb, accepted) = done.0.take().unwrap();
+        assert!(accepted);
+        assert_eq!(pb.flash.len(), total);
+        pb.flash.with_bytes(|tbf| {
+            assert_eq!(credentials.data(tbf).unwrap()[0], 0xC0);
+        });
+    }
+
+    #[test]
+    fn wrong_token_from_policy_is_an_error() {
+        let (pb, _) = binary();
+        let (other, _) = binary();
+
+        let policy: &'static HoldingPolicy = leak(Box::new(HoldingPolicy {
+            client: OptionalCell::empty(),
+            held: OptionalCell::empty(),
+        }));
+        let machine: &'static ProcessCheckerMachine =
+            leak(Box::new(ProcessCheckerMachine::new(policy)));
+        let done: &'static Done = leak(Box::new(Done(OptionalCell::empty())));
+        machine.set_client(done);
+
+        assert!(machine.check(pb).is_ok());
+        let (credentials, _token) = policy.held.take().unwrap();
+        machine.check_done(Ok(CheckResult::Accept(None)), credentials, other.flash);
+        let (_pb, accepted) = done.0.take().unwrap();
+        assert!(!accepted);
+    }
+}

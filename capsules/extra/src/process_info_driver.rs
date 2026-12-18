@@ -157,8 +157,7 @@ impl<C: ProcessManagementCapability + ProcessStartCapability> SyscallDriver for 
 
                                                 let name_len = n.len();
                                                 let buffer_len = s.len();
-                                                let copy_len =
-                                                    core::cmp::min(name_len, buffer_len);
+                                                let copy_len = core::cmp::min(name_len, buffer_len);
 
                                                 // Copy as much as we can into the
                                                 // allowed buffer.

@@ -848,29 +848,33 @@ impl TbfHeader {
     /// Get the offset and size of a given flash region.
     pub fn get_writeable_flash_region(&self, tbf: &[u8], index: usize) -> (usize, usize) {
         match *self {
-            TbfHeader::TbfHeaderV2(hd) => hd.writeable_regions.and_then(|s| s.get(tbf)).map_or((0, 0), |wr_slice| {
-                fn get_region(
-                    wr_slice: &[u8],
-                    index: usize,
-                ) -> Result<TbfHeaderV2WriteableFlashRegion, ()> {
-                    let wfr_len = size_of::<TbfHeaderV2WriteableFlashRegion>();
+            TbfHeader::TbfHeaderV2(hd) => {
+                hd.writeable_regions
+                    .and_then(|s| s.get(tbf))
+                    .map_or((0, 0), |wr_slice| {
+                        fn get_region(
+                            wr_slice: &[u8],
+                            index: usize,
+                        ) -> Result<TbfHeaderV2WriteableFlashRegion, ()> {
+                            let wfr_len = size_of::<TbfHeaderV2WriteableFlashRegion>();
 
-                    let wfr = wr_slice
-                        .get(index * wfr_len..(index + 1) * wfr_len)
-                        .ok_or(())?
-                        .try_into()
-                        .or(Err(()))?;
-                    Ok(wfr)
-                }
+                            let wfr = wr_slice
+                                .get(index * wfr_len..(index + 1) * wfr_len)
+                                .ok_or(())?
+                                .try_into()
+                                .or(Err(()))?;
+                            Ok(wfr)
+                        }
 
-                match get_region(wr_slice, index) {
-                    Ok(wr) => (
-                        wr.writeable_flash_region_offset as usize,
-                        wr.writeable_flash_region_size as usize,
-                    ),
-                    Err(()) => (0, 0),
-                }
-            }),
+                        match get_region(wr_slice, index) {
+                            Ok(wr) => (
+                                wr.writeable_flash_region_offset as usize,
+                                wr.writeable_flash_region_size as usize,
+                            ),
+                            Err(()) => (0, 0),
+                        }
+                    })
+            }
             _ => (0, 0),
         }
     }
@@ -1000,7 +1004,10 @@ impl TbfHeader {
 
     /// Get the number of valid `read_ids` and the `read_ids`.
     /// Returns `None` if a `read_ids` is not included.
-    pub fn get_storage_read_ids(&self, tbf: &[u8]) -> Option<(usize, [u32; NUM_STORAGE_PERMISSIONS])> {
+    pub fn get_storage_read_ids(
+        &self,
+        tbf: &[u8],
+    ) -> Option<(usize, [u32; NUM_STORAGE_PERMISSIONS])> {
         match self {
             TbfHeader::TbfHeaderV2(hd) => match hd.storage_permissions.and_then(|s| s.get(tbf)) {
                 Some(storage_permissions_tlv_slice) => {
@@ -1021,7 +1028,10 @@ impl TbfHeader {
 
     /// Get the number of valid `access_ids` and the `access_ids`.
     /// Returns `None` if a `access_ids` is not included.
-    pub fn get_storage_modify_ids(&self, tbf: &[u8]) -> Option<(usize, [u32; NUM_STORAGE_PERMISSIONS])> {
+    pub fn get_storage_modify_ids(
+        &self,
+        tbf: &[u8],
+    ) -> Option<(usize, [u32; NUM_STORAGE_PERMISSIONS])> {
         match self {
             TbfHeader::TbfHeaderV2(hd) => match hd.storage_permissions.and_then(|s| s.get(tbf)) {
                 Some(storage_permissions_tlv_slice) => {

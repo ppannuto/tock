@@ -13,8 +13,7 @@ macro_rules! app_checker_signature_component_static {
     ($S:ty, $H:ty, $HASH_LEN:expr, $SIGNATURE_LEN:expr $(,)?) => {{
         let hash_buffer = kernel::static_buf!([u8; $HASH_LEN]);
         let signature_buffer = kernel::static_buf!([u8; $SIGNATURE_LEN]);
-        let chunk_buffer =
-            kernel::static_buf!([u8; $crate::appid::checker_signature::CHUNK_LEN]);
+        let chunk_buffer = kernel::static_buf!([u8; $crate::appid::checker_signature::CHUNK_LEN]);
         let checker = kernel::static_buf!(
             capsules_system::process_checker::signature::AppCheckerSignature<
                 'static,

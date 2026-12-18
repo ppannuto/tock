@@ -26,10 +26,7 @@ impl AppIdAssignerNamesComponent {
 
 impl Component for AppIdAssignerNamesComponent {
     type StaticInput = &'static mut MaybeUninit<
-        capsules_system::process_checker::basic::AppIdAssignerNames<
-            'static,
-            fn(&str) -> u32,
-        >,
+        capsules_system::process_checker::basic::AppIdAssignerNames<'static, fn(&str) -> u32>,
     >;
 
     type Output = &'static capsules_system::process_checker::basic::AppIdAssignerNames<
@@ -40,8 +37,7 @@ impl Component for AppIdAssignerNamesComponent {
     fn finalize(self, s: Self::StaticInput) -> Self::Output {
         s.write(
             capsules_system::process_checker::basic::AppIdAssignerNames::new(
-                &((|s| kernel::utilities::helpers::crc32_posix(s.as_bytes()))
-                    as fn(&str) -> u32),
+                &((|s| kernel::utilities::helpers::crc32_posix(s.as_bytes())) as fn(&str) -> u32),
             ),
         )
     }
