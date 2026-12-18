@@ -582,34 +582,44 @@ unsafe extern "cdecl" fn main() {
     debug!("QEMU i486 \"Q35\" machine, initialization complete.");
     debug!("Entering main loop.");
 
-    // These symbols are defined in the linker script.
-    extern "C" {
-        /// Beginning of the ROM region containing app images.
-        static _sapps: u8;
-        /// End of the ROM region containing app images.
-        static _eapps: u8;
-        /// Beginning of the RAM region for app memory.
-        static mut _sappmem: u8;
-        /// End of the RAM region for app memory.
-        static _eappmem: u8;
-    }
-
     // ---------- PROCESS LOADING, SCHEDULER LOOP ----------
 
-    kernel::process::load_processes(
+    // SAFETY: `_sapps` and `_eapps` bound the app flash region in the linker
+    // script, and it is readable. Nothing else on this board accesses it except
+    // through these cells.
+    let app_flash_cells = unsafe {
+        kernel::utilities::helpers::claim_linker_region!(
+            "_sapps",
+            "_eapps",
+            x86::support::linker_region_bounds
+        )
+    }
+    .unwrap();
+    // SAFETY: app flash is programmed (or erased) before the kernel starts, and
+    // this is the only token created from these cells.
+    let app_flash = unsafe { kernel::process_flash::ReadOnlyFlashToken::new(app_flash_cells) };
+    // SAFETY: `_sappmem` and `_eappmem` bound the app memory region in the
+    // linker script; it is RAM and nothing else on this board accesses it.
+    let app_memory = unsafe {
+        kernel::utilities::helpers::claim_linker_region_mut!(
+            "_sappmem",
+            "_eappmem",
+            x86::support::linker_region_bounds
+        )
+    }
+    .unwrap();
+
+    kernel::process::load_processes_from_token(
         board_kernel,
         chip,
-        core::slice::from_raw_parts(
-            ptr::addr_of!(_sapps),
-            ptr::addr_of!(_eapps) as usize - ptr::addr_of!(_sapps) as usize,
-        ),
-        core::slice::from_raw_parts_mut(
-            ptr::addr_of_mut!(_sappmem),
-            ptr::addr_of!(_eappmem) as usize - ptr::addr_of!(_sappmem) as usize,
-        ),
+        app_flash,
+        app_memory,
         &FAULT_RESPONSE,
         &process_mgmt_cap,
     )
+    // The unscanned tail of app flash comes back; this board has no use
+    // for it (no dynamic loading), so it is dropped.
+    .map(|_unused_flash| ())
     .unwrap_or_else(|err| {
         debug!("Error loading processes!");
         debug!("{:?}", err);

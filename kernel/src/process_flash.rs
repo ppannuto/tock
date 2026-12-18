@@ -395,8 +395,11 @@ impl FlashToken<ReadOnly> {
 
     /// Create a token for flash given as a shared slice.
     ///
-    /// TODO(strict-prov): Remove once boards claim app flash and pass a token
-    /// to [`load_processes`](crate::process::load_processes).
+    /// TODO(scratch): only used by the legacy
+    /// [`load_processes`](crate::process::load_processes) shim; delete with
+    /// it once every board calls `load_processes_from_token`. See
+    /// SCRATCH_NOTES.md, "from_static_slice survey", for the boards where
+    /// that is not mechanical.
     ///
     /// # Safety
     ///

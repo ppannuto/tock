@@ -13,6 +13,7 @@
 //! features a particular board requires.
 
 use core::fmt;
+use core::mem::MaybeUninit;
 
 use crate::capabilities::{FlashPoolCapability, ProcessManagementCapability};
 use crate::config;
@@ -146,15 +147,58 @@ pub fn load_processes<C: Chip>(
 ) -> Result<(), ProcessLoadError> {
     // SAFETY: Nothing writes process flash through tokens loaded by this
     // function: it creates processes, which never move their tokens to a
-    // writer.
-    // TODO(strict-prov): Boards still pass app flash to this function as a
-    // shared slice. Move them to tokens.
+    // writer (no flash pool capability, no process flash take capability can
+    // be told apart here -- see the TODO).
+    // TODO(scratch): legacy shim for the ~50 boards that still build app
+    // flash as a shared slice from `_sapps`/`_eapps`. Converting them to
+    // `load_processes_from_token` is mechanical for all but a handful (see
+    // SCRATCH_NOTES.md, "from_static_slice survey"); the shim is kept only
+    // so the scratch tree builds. It is UNSOUND in combination with
+    // [appflash-take]: a board that uses this shim and also gives `AppFlash`
+    // a token flash driver would write through a `&[u8]`-derived pointer.
     let app_flash = unsafe { ReadOnlyFlashToken::from_static_slice(app_flash) };
-    load_processes_from_flash::<C, ProcessStandardDebugFull>(
+    load_processes_from_token(
         kernel,
         chip,
         app_flash,
-        app_memory,
+        // `&mut [u8]` -> `&mut [MaybeUninit<u8>]`: same layout, weaker
+        // validity; nothing reads through it as `u8` again (the loader only
+        // keeps a raw pointer).
+        unsafe { &mut *(core::ptr::from_mut(app_memory) as *mut [MaybeUninit<u8>]) },
+        fault_policy,
+        _capability_management,
+    )
+    .map(|_unused_flash| ())
+}
+
+/// Load processes from a claimed region of flash (see
+/// `kernel::utilities::helpers::claim_linker_region!`).
+///
+/// As [`load_processes`], but app flash is passed as the token for the whole
+/// region and app memory as claimed by `claim_linker_region_mut!`.
+///
+/// On success returns the token for the flash after the last TBF object
+/// that was looked at (the unscanned tail; empty if flash is full). Boards
+/// with no further use for it can drop it. Flash of TBF objects that were
+/// skipped (padding, disabled, unparsable, failed to load) is NOT returned:
+/// there is no pool on this path and it is leaked.
+// Inline for the same reason as `load_processes`.
+#[inline(always)]
+pub fn load_processes_from_token<C: Chip>(
+    kernel: &'static Kernel,
+    chip: &'static C,
+    app_flash: ReadOnlyFlashToken,
+    app_memory: &'static mut [MaybeUninit<u8>],
+    fault_policy: &'static dyn ProcessFaultPolicy,
+    _capability_management: &dyn ProcessManagementCapability,
+) -> Result<ReadOnlyFlashToken, ProcessLoadError> {
+    let unused_flash = load_processes_from_flash::<C, ProcessStandardDebugFull>(
+        kernel,
+        chip,
+        app_flash,
+        // The loader carves process memory out of this by raw pointer and
+        // never reads it before writing it.
+        core::ptr::from_mut(app_memory) as *mut [u8],
         fault_policy,
     )?;
 
@@ -164,7 +208,7 @@ pub fn load_processes<C: Chip>(
             debug!("Running {}", proc.get_process_name());
         }
     }
-    Ok(())
+    Ok(unused_flash)
 }
 
 /// Helper function to load processes from flash into an array of active
@@ -194,7 +238,7 @@ fn load_processes_from_flash<C: Chip, D: ProcessStandardDebug + 'static>(
     app_flash: ReadOnlyFlashToken,
     app_memory: *mut [u8],
     fault_policy: &'static dyn ProcessFaultPolicy,
-) -> Result<(), ProcessLoadError> {
+) -> Result<ReadOnlyFlashToken, ProcessLoadError> {
     if config::CONFIG.debug_load_processes {
         debug!(
             "Loading processes from flash={:#010X}-{:#010X} into sram={:#010X}-{:#010X}",
@@ -294,7 +338,7 @@ fn load_processes_from_flash<C: Chip, D: ProcessStandardDebug + 'static>(
             }
         }
     }
-    Ok(())
+    Ok(remaining_flash)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
