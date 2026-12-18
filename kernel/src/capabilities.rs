@@ -69,6 +69,20 @@ pub unsafe trait ProcessManagementCapability {}
 /// Capabilities can only be created in trusted crates that can use `unsafe`.
 pub unsafe trait FlashPoolCapability {}
 
+/// The `ProcessFlashTakeCapability` allows the holder to take the token for
+/// the programmable section of a live process's flash out of the process, in
+/// order to move it to a flash driver for a write, and to give it back.
+/// [appflash-take]
+///
+/// This is deliberately separate from [`FlashPoolCapability`]: the holder can
+/// have a process's own flash rewritten (on that process's request), but
+/// cannot reach unused flash or other read-only flash.
+///
+/// # Safety
+///
+/// Capabilities can only be created in trusted crates that can use `unsafe`.
+pub unsafe trait ProcessFlashTakeCapability {}
+
 /// The `ProcessStartCapability` allows the holder to start a process.
 ///
 /// This is controlled and separate from `ProcessManagementCapability`

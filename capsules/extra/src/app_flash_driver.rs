@@ -28,8 +28,11 @@
 
 use core::cmp;
 
-use kernel::grant::{AllowRoCount, AllowRwCount, Grant, UpcallCount};
+use kernel::capabilities::ProcessFlashTakeCapability;
+use kernel::grant::{AllowRoCount, AllowRwCount, Grant, GrantKernelData, UpcallCount};
 use kernel::hil;
+use kernel::hil::token_flash::{TokenFlash, TokenFlashClient};
+use kernel::process_flash::ProgrammableFlashToken;
 use kernel::processbuffer::ReadableProcessBuffer;
 use kernel::syscall::{CommandReturn, SyscallDriver};
 use kernel::utilities::cells::{OptionalCell, TakeCell};
@@ -63,6 +66,12 @@ pub struct App {
 
 pub struct AppFlash<'a> {
     driver: &'a dyn hil::nonvolatile_storage::NonvolatileStorage<'a>,
+    /// SCRATCH [appflash-take]: when set, writes go through the process's
+    /// flash token and this driver, and `driver` is not used.
+    token_flash: OptionalCell<(
+        &'a dyn TokenFlash<'a>,
+        &'a dyn ProcessFlashTakeCapability,
+    )>,
     apps: Grant<
         App,
         UpcallCount<{ upcall::COUNT }>,
@@ -86,10 +95,118 @@ impl<'a> AppFlash<'a> {
     ) -> AppFlash<'a> {
         AppFlash {
             driver,
+            token_flash: OptionalCell::empty(),
             apps: grant,
             current_app: OptionalCell::empty(),
             buffer: TakeCell::new(buffer),
         }
+    }
+
+    /// SCRATCH [appflash-take]: write through flash tokens from now on. For
+    /// each write, the process's programmable flash token is taken out of
+    /// the process (which needs `cap`), moved to `flash`, and given back to
+    /// the process when the write is done.
+    ///
+    /// The caller must also make this object the client of `flash`.
+    pub fn set_token_flash(
+        &self,
+        flash: &'a dyn TokenFlash<'a>,
+        cap: &'a dyn ProcessFlashTakeCapability,
+    ) {
+        self.token_flash.set((flash, cap));
+    }
+
+    /// Start writing `buffer[..length]` to `flash_address` for `processid`.
+    fn start_write(
+        &self,
+        processid: ProcessId,
+        flash_address: usize,
+        buffer: &'static mut [u8],
+        length: usize,
+    ) -> Result<(), (ErrorCode, &'static mut [u8])> {
+        let Some((flash, cap)) = self.token_flash.get() else {
+            // TODO(scratch): [appflash-take] Boards that have not given
+            // this driver a token flash driver still write app flash by
+            // address (the range was checked in `enqueue_write`).
+            return self.driver.write(buffer, flash_address, length);
+        };
+
+        // The token IS the permission to write: whatever the process asks
+        // for must lie within its range, checked here, at the time of the
+        // write. The process's flash addresses stay valid while it is away.
+        let Some(token) = processid.take_programmable_flash(cap) else {
+            // The process is gone, or its token is already with a writer.
+            return Err((ErrorCode::BUSY, buffer));
+        };
+        let in_range = flash_address >= token.addr()
+            && flash_address
+                .checked_add(length)
+                .is_some_and(|end| end <= token.end_addr());
+        if !in_range {
+            self.return_token(processid, token);
+            return Err((ErrorCode::INVAL, buffer));
+        }
+        let offset = flash_address - token.addr();
+        // The whole section goes to the driver, not just the bytes to
+        // write: the driver may need to erase and restore whole pages
+        // around them, and may only touch what the token covers.
+        flash
+            .write_token(token, offset, buffer, length)
+            .map_err(|(e, token, buffer)| {
+                self.return_token(processid, token);
+                (e, buffer)
+            })
+    }
+
+    /// Give a process its programmable flash token back.
+    fn return_token(&self, processid: ProcessId, token: ProgrammableFlashToken) {
+        self.token_flash.map(|(_, cap)| {
+            if let Err(token) = processid.return_programmable_flash(token, cap) {
+                // The process was removed while its flash was being
+                // written. This capsule has no way to give the range to the
+                // pool of unused flash, so it is leaked.
+                kernel::debug!(
+                    "AppFlash: no owner for flash {:#x}-{:#x}",
+                    token.addr(),
+                    token.end_addr()
+                );
+            }
+        });
+    }
+
+    /// Copy the process's allowed buffer into the internal buffer and start
+    /// writing it to `flash_address`.
+    fn copy_and_write(
+        &self,
+        processid: ProcessId,
+        flash_address: usize,
+        kernel_data: &GrantKernelData,
+    ) -> Result<(), ErrorCode> {
+        let buffer = self.buffer.take().ok_or(ErrorCode::RESERVE)?;
+        // The borrow of the allowed buffer (which may itself lie in the
+        // process's flash) ends before the write starts.
+        let length = kernel_data
+            .get_readonly_processbuffer(ro_allow::BUFFER)
+            .and_then(|app_buffer| {
+                app_buffer.enter(|app_buffer| {
+                    let length = cmp::min(buffer.len(), app_buffer.len());
+                    let d = &app_buffer[0..length];
+                    for (i, c) in buffer[0..length].iter_mut().enumerate() {
+                        *c = d[i].get();
+                    }
+                    length
+                })
+            })
+            .unwrap_or(0);
+        if length == 0 {
+            self.buffer.replace(buffer);
+            return Err(ErrorCode::RESERVE);
+        }
+        self.start_write(processid, flash_address, buffer, length)
+            .map_err(|(e, buffer)| {
+                self.buffer.replace(buffer);
+                e
+            })
     }
 
     // Check to see if we are doing something. If not, go ahead and do this
@@ -98,13 +215,12 @@ impl<'a> AppFlash<'a> {
     fn enqueue_write(&self, flash_address: usize, processid: ProcessId) -> Result<(), ErrorCode> {
         self.apps
             .enter(processid, |app, kernel_data| {
-                // Check that this is a valid range in the app's flash.
+                // Check that this is a valid range in the app's flash. With
+                // tokens this is only an early answer for the process: the
+                // real check is against the token in `start_write`.
                 let flash_length = kernel_data
                     .get_readonly_processbuffer(ro_allow::BUFFER)
                     .map_or(0, |buffer| buffer.len());
-                // TODO(strict-prov): [appflash-take] [flash-hil] Take the
-                // process's programmable flash token for the write, rather than
-                // checking an address range.
                 let (app_flash_start, app_flash_end) = processid.get_editable_flash_range();
                 if flash_address < app_flash_start
                     || flash_address >= app_flash_end
@@ -115,31 +231,8 @@ impl<'a> AppFlash<'a> {
 
                 if self.current_app.is_none() {
                     self.current_app.set(processid);
-
-                    kernel_data
-                        .get_readonly_processbuffer(ro_allow::BUFFER)
-                        .and_then(|buffer| {
-                            buffer.enter(|app_buffer| {
-                                // Copy contents to internal buffer and write it.
-                                self.buffer
-                                    .take()
-                                    .map_or(Err(ErrorCode::RESERVE), |buffer| {
-                                        let length = cmp::min(buffer.len(), app_buffer.len());
-                                        let d = &app_buffer[0..length];
-                                        for (i, c) in buffer[0..length].iter_mut().enumerate() {
-                                            *c = d[i].get();
-                                        }
-
-                                        self.driver.write(buffer, flash_address, length).map_err(
-                                            |(e, buf)| {
-                                                self.buffer.replace(buf);
-                                                e
-                                            },
-                                        )
-                                    })
-                            })
-                        })
-                        .unwrap_or(Err(ErrorCode::RESERVE))
+                    self.copy_and_write(processid, flash_address, kernel_data)
+                        .inspect_err(|_| self.current_app.clear())
                 } else {
                     // Queue this request for later.
                     if app.pending_command {
@@ -153,12 +246,9 @@ impl<'a> AppFlash<'a> {
             })
             .unwrap_or_else(|err| Err(err.into()))
     }
-}
 
-impl hil::nonvolatile_storage::NonvolatileStorageClient for AppFlash<'_> {
-    fn read_done(&self, _buffer: &'static mut [u8], _length: usize) {}
-
-    fn write_done(&self, buffer: &'static mut [u8], _length: usize) {
+    /// A write is over and `buffer` is back.
+    fn write_finished(&self, buffer: &'static mut [u8]) {
         // Put our write buffer back.
         self.buffer.replace(buffer);
 
@@ -176,35 +266,13 @@ impl hil::nonvolatile_storage::NonvolatileStorageClient for AppFlash<'_> {
                 if app.pending_command {
                     app.pending_command = false;
                     self.current_app.set(processid);
-                    let flash_address = app.flash_address;
-
-                    kernel_data
-                        .get_readonly_processbuffer(ro_allow::BUFFER)
-                        .and_then(|buffer| {
-                            buffer.enter(|app_buffer| {
-                                self.buffer.take().is_some_and(|buffer| {
-                                    if app_buffer.len() != 512 {
-                                        false
-                                    } else {
-                                        // Copy contents to internal buffer and write it.
-                                        let length = cmp::min(buffer.len(), app_buffer.len());
-                                        let d = &app_buffer[0..length];
-                                        for (i, c) in buffer[0..length].iter_mut().enumerate() {
-                                            *c = d[i].get();
-                                        }
-
-                                        match self.driver.write(buffer, flash_address, length) {
-                                            Ok(()) => true,
-                                            Err((_e, buf)) => {
-                                                self.buffer.replace(buf);
-                                                false
-                                            }
-                                        }
-                                    }
-                                })
-                            })
-                        })
-                        .unwrap_or(false)
+                    let started = self
+                        .copy_and_write(processid, app.flash_address, kernel_data)
+                        .is_ok();
+                    if !started {
+                        self.current_app.clear();
+                    }
+                    started
                 } else {
                     false
                 }
@@ -213,6 +281,34 @@ impl hil::nonvolatile_storage::NonvolatileStorageClient for AppFlash<'_> {
                 break;
             }
         }
+    }
+}
+
+impl hil::nonvolatile_storage::NonvolatileStorageClient for AppFlash<'_> {
+    fn read_done(&self, _buffer: &'static mut [u8], _length: usize) {}
+
+    fn write_done(&self, buffer: &'static mut [u8], _length: usize) {
+        self.write_finished(buffer);
+    }
+}
+
+impl TokenFlashClient for AppFlash<'_> {
+    fn write_token_done(
+        &self,
+        _result: Result<(), ErrorCode>,
+        token: ProgrammableFlashToken,
+        buffer: &'static mut [u8],
+        _length: usize,
+    ) {
+        // The process gets its flash back before it is told about the
+        // write (and so before it can run again because of it).
+        match self.current_app.get() {
+            Some(processid) => self.return_token(processid, token),
+            None => {
+                // Not reachable: `current_app` is set for every write.
+            }
+        }
+        self.write_finished(buffer);
     }
 }
 

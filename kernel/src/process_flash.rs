@@ -332,6 +332,67 @@ impl FlashToken<Writing> {
         self.root.as_ptr().wrapping_add(self.start).cast()
     }
 
+    /// SCRATCH [flash-hil]: Write `data` to `[offset, offset + data.len())`
+    /// of the token's range, one byte at a time, with volatile writes. For
+    /// writers whose flash is plain memory.
+    ///
+    /// Fails, writing nothing, if that is not within the token's range.
+    pub fn write_volatile_bytes(&self, offset: usize, data: &[u8]) -> Result<(), ()> {
+        let end = offset.checked_add(data.len()).ok_or(())?;
+        if end > self.len {
+            return Err(());
+        }
+        let base = self.as_mut_ptr();
+        for (i, byte) in data.iter().enumerate() {
+            // SAFETY: `offset + i` is within the token's range (checked
+            // above), which lies within the claimed region `base` has
+            // provenance for. The region is made of `UnsafeCell`s, so it may
+            // be written through a pointer derived from a shared reference.
+            // No reference to these bytes exists: this is the only token for
+            // them, and a `Writing` token cannot be borrowed. `data` is a
+            // live reference, so it cannot be part of this range either.
+            unsafe { base.add(offset + i).write_volatile(*byte) };
+        }
+        Ok(())
+    }
+
+    /// SCRATCH [flash-hil]: Write one little-endian 32-bit word at `offset`
+    /// of the token's range with a single volatile write, as memory-mapped
+    /// flash controllers that program a word per bus write need.
+    ///
+    /// Fails, writing nothing, if the word is not within the token's range
+    /// or its address is not a multiple of 4.
+    pub fn write_volatile_word(&self, offset: usize, word: u32) -> Result<(), ()> {
+        let end = offset.checked_add(4).ok_or(())?;
+        let ptr = self.as_mut_ptr().wrapping_add(offset).cast::<u32>();
+        if end > self.len || !ptr.is_aligned() {
+            return Err(());
+        }
+        // SAFETY: As for `write_volatile_bytes`; the four bytes are within
+        // the token's range and `ptr` is aligned for a `u32`.
+        unsafe { ptr.write_volatile(word) };
+        Ok(())
+    }
+
+    /// SCRATCH [flash-hil]: Read `[offset, offset + out.len())` of the
+    /// token's range into `out`, for a writer that must preserve what it
+    /// is about to erase.
+    ///
+    /// Fails if that is not within the token's range.
+    pub fn read_volatile_bytes(&self, offset: usize, out: &mut [u8]) -> Result<(), ()> {
+        let end = offset.checked_add(out.len()).ok_or(())?;
+        if end > self.len {
+            return Err(());
+        }
+        let base = self.as_mut_ptr().cast_const();
+        for (i, byte) in out.iter_mut().enumerate() {
+            // SAFETY: In bounds as for `write_volatile_bytes`, and the
+            // claimed region is initialized (see `new`).
+            *byte = unsafe { base.add(offset + i).read_volatile() };
+        }
+        Ok(())
+    }
+
     /// Finish a write: acquire the token's range back from the writer.
     ///
     /// `fence` ensures that Rust observes everything the writer wrote, as for

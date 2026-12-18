@@ -212,6 +212,43 @@ impl ProcessId {
         })
     }
 
+    /// [appflash-take] Take the token for the process's editable flash
+    /// range (see `get_editable_flash_range`), to have a flash driver write
+    /// it. `None` if the process is gone, does not own its flash through
+    /// tokens, or the token is already away.
+    pub fn take_programmable_flash(
+        &self,
+        cap: &dyn capabilities::ProcessFlashTakeCapability,
+    ) -> Option<crate::process_flash::ProgrammableFlashToken> {
+        self.kernel
+            .get_process(*self)
+            .and_then(|process| process.take_programmable_flash(cap))
+    }
+
+    /// [appflash-take] Give back a token from `take_programmable_flash`.
+    ///
+    /// The token goes to whichever process in the process array owns that
+    /// range of flash, even if this `ProcessId` is stale by now (the process
+    /// was restarted or has faulted while the token was away): the flash
+    /// belongs to the process's slot, not to one incarnation of it.
+    ///
+    /// Returns the token if no process takes it (the process was removed
+    /// from the process array while its token was away).
+    pub fn return_programmable_flash(
+        &self,
+        token: crate::process_flash::ProgrammableFlashToken,
+        cap: &dyn capabilities::ProcessFlashTakeCapability,
+    ) -> Result<(), crate::process_flash::ProgrammableFlashToken> {
+        let mut token = token;
+        for process in self.kernel.get_process_iter() {
+            match process.return_programmable_flash(token, cap) {
+                Ok(()) => return Ok(()),
+                Err(t) => token = t,
+            }
+        }
+        Err(token)
+    }
+
     /// Get the storage permissions for the process. These permissions indicate
     /// what the process is allowed to read and write. Returns `None` if the
     /// process has no storage permissions.
@@ -583,6 +620,32 @@ pub trait Process {
         _cap: &dyn crate::capabilities::FlashPoolCapability,
     ) -> Option<crate::process_flash::ProgrammableFlashToken> {
         None
+    }
+
+    /// [appflash-take] Take the token for the programmable section of the
+    /// process's flash (what `get_addresses()` reports as
+    /// `flash_non_protected_start..flash_end`), to move it to a flash
+    /// driver for a write. It must come back through
+    /// [`return_programmable_flash`](Process::return_programmable_flash).
+    ///
+    /// Returns `None` if the process does not own flash through tokens, or
+    /// the token is already away.
+    fn take_programmable_flash(
+        &self,
+        _cap: &dyn crate::capabilities::ProcessFlashTakeCapability,
+    ) -> Option<crate::process_flash::ProgrammableFlashToken> {
+        None
+    }
+
+    /// Give back the token from
+    /// [`take_programmable_flash`](Process::take_programmable_flash).
+    /// Returns the token if it is not this process's programmable section.
+    fn return_programmable_flash(
+        &self,
+        token: crate::process_flash::ProgrammableFlashToken,
+        _cap: &dyn crate::capabilities::ProcessFlashTakeCapability,
+    ) -> Result<(), crate::process_flash::ProgrammableFlashToken> {
+        Err(token)
     }
 
     /// Get the completion code if the process has previously terminated.

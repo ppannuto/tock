@@ -14,7 +14,7 @@ use crate::Kernel;
 use crate::config;
 use crate::debug;
 use crate::deferred_call::{DeferredCall, DeferredCallClient};
-use crate::hil::nonvolatile_storage::{NonvolatileStorage, NonvolatileStorageClient};
+use crate::hil::token_flash::{TokenFlash, TokenFlashClient};
 use crate::platform::chip::Chip;
 use crate::process::{ProcessLoadingAsyncClient, ShortId};
 use crate::process_flash::{KernelFlashPoolCapability, ProgrammableFlashToken};
@@ -178,7 +178,7 @@ pub struct SequentialDynamicBinaryStorage<
     'b,
     C: Chip + 'static,
     D: ProcessStandardDebug + 'static,
-    F: NonvolatileStorage<'b>,
+    F: TokenFlash<'b>,
 > {
     kernel: &'static Kernel,
     flash_driver: &'b F,
@@ -194,21 +194,24 @@ pub struct SequentialDynamicBinaryStorage<
     /// turns it into a process binary (`load`), or until the install is
     /// abandoned, when it goes back to the pool. While it is here, nothing
     /// else can borrow that flash.
-    app_flash: MapCell<ProgrammableFlashToken>,
-    /// The token covering the write that is in progress in the flash
-    /// driver, and whether it is `app_flash` (as opposed to a range taken
-    /// from the pool just for this write, such as for a padding header).
     ///
-    /// TODO(strict-prov): [flash-hil] [send-to-writer] This token should
-    /// travel to the flash driver with the write (`start_write`) and come
-    /// back in `write_done`. For now it is parked here, which at least keeps
-    /// it away from every borrower for the duration of the write.
-    writing: MapCell<(ProgrammableFlashToken, bool)>,
+    /// On a flash driver with a write granularity (pages), this token can
+    /// grow beyond the app: a write needs the token for every page it
+    /// touches, so the rest of such a page is taken from the pool and
+    /// merged in (`grow`). `trim_app_flash` gives the extra back.
+    ///
+    /// The cell is empty while a write to the app's flash is in progress:
+    /// the token is then with the flash driver.
+    app_flash: MapCell<ProgrammableFlashToken>,
+    /// [send-to-writer] `Some` while a token is with the flash driver for a
+    /// write: `true` if it is `app_flash`, `false` if it is a range taken
+    /// from the pool just for this write (such as for a padding header).
+    in_flight: OptionalCell<bool>,
     state: Cell<State>,
     deferred_call: DeferredCall,
 }
 
-impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileStorage<'b>>
+impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
     SequentialDynamicBinaryStorage<'a, 'b, C, D, F>
 {
     pub fn new(
@@ -228,7 +231,7 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
             uninstall_client: OptionalCell::empty(),
             process_metadata: OptionalCell::empty(),
             app_flash: MapCell::empty(),
-            writing: MapCell::empty(),
+            in_flight: OptionalCell::empty(),
             state: Cell::new(State::Idle),
             deferred_call: DeferredCall::new(),
         }
@@ -239,44 +242,141 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
         self.state.set(State::Idle);
         self.process_metadata.take();
         // Whatever the new app's flash holds now, it is unused again. (If a
-        // write to it is still in progress, `end_write` returns it.)
+        // write to it is still in progress, the token is with the flash
+        // driver, and `end_write` returns it to the pool.)
         if let Some(flash) = self.app_flash.take() {
             self.loader_driver.return_unused_flash(flash);
         }
     }
 
-    /// Get hold of the token for `[address, address + length)` before
-    /// writing it: either the new app's flash, or a range of the pool of
-    /// unused flash. Fails if the range is neither, so this never writes
-    /// flash that a process or process binary owns.
-    fn begin_write(&self, address: usize, length: usize) -> Result<(), ErrorCode> {
-        if self.writing.is_some() {
+    /// Extend `token` so that it covers `[start, end)`, with flash from the
+    /// pool of unused flash. Returns the token as it was if the pool does
+    /// not have what is missing (someone else owns it).
+    fn grow(
+        &self,
+        token: ProgrammableFlashToken,
+        start: usize,
+        end: usize,
+    ) -> Result<ProgrammableFlashToken, ProgrammableFlashToken> {
+        let mut token = token;
+        if start < token.addr() {
+            let Some(front) = self
+                .loader_driver
+                .take_unused_flash(start, token.addr() - start)
+            else {
+                return Err(token);
+            };
+            token = match front.merge(token) {
+                Ok(merged) => merged,
+                Err((front, token)) => {
+                    self.loader_driver.return_unused_flash(front);
+                    return Err(token);
+                }
+            };
+        }
+        if token.end_addr() < end {
+            // If this fails, what was added at the front stays: it is given
+            // back when the token is trimmed or returned to the pool.
+            let Some(back) = self
+                .loader_driver
+                .take_unused_flash(token.end_addr(), end - token.end_addr())
+            else {
+                return Err(token);
+            };
+            token = match token.merge(back) {
+                Ok(merged) => merged,
+                Err((token, back)) => {
+                    self.loader_driver.return_unused_flash(back);
+                    return Err(token);
+                }
+            };
+        }
+        Ok(token)
+    }
+
+    /// Cut `token` down to the new app's flash, returning whatever `grow`
+    /// added around it to the pool.
+    fn trim_app_flash(&self, token: ProgrammableFlashToken) -> ProgrammableFlashToken {
+        let Some(metadata) = self.process_metadata.get() else {
+            return token;
+        };
+        let mut token = token;
+        let front_len = metadata.new_app_start_addr.saturating_sub(token.addr());
+        if front_len > 0 {
+            if let Some(front) = token.split_off_front(front_len) {
+                self.loader_driver.return_unused_flash(front);
+            }
+        }
+        if token.len() > metadata.new_app_length {
+            token = match token.split_at(metadata.new_app_length) {
+                Ok((app, back)) => {
+                    self.loader_driver.return_unused_flash(back);
+                    app
+                }
+                Err(token) => token,
+            };
+        }
+        token
+    }
+
+    /// Get hold of the token to write `[address, address + length)` with,
+    /// and the offset of `address` in it. [send-to-writer]
+    ///
+    /// The token covers the write rounded out to the flash driver's write
+    /// granularity, because the driver erases and reprograms whole pages.
+    /// It is either the new app's flash (grown from the pool if the write's
+    /// pages reach outside it) or a range of the pool of unused flash. This
+    /// fails if any byte of those pages is neither, so nothing here ever
+    /// writes -- or erases and restores -- flash that a process or process
+    /// binary owns.
+    fn begin_write(
+        &self,
+        address: usize,
+        length: usize,
+    ) -> Result<(ProgrammableFlashToken, usize), ErrorCode> {
+        if self.in_flight.is_some() {
             return Err(ErrorCode::BUSY);
         }
+        let granularity = core::cmp::max(self.flash_driver.write_granularity(), 1);
         let end = address.checked_add(length).ok_or(ErrorCode::INVAL)?;
+        let start = address - address % granularity;
+        let end = end
+            .checked_next_multiple_of(granularity)
+            .ok_or(ErrorCode::INVAL)?;
+
         if let Some(token) = self.app_flash.take() {
-            if token.addr() <= address && end <= token.end_addr() {
-                self.writing.put((token, true));
-                return Ok(());
+            if token.addr() < end && start < token.end_addr() {
+                return match self.grow(token, start, end) {
+                    Ok(token) => {
+                        self.in_flight.set(true);
+                        let offset = address - token.addr();
+                        Ok((token, offset))
+                    }
+                    Err(token) => {
+                        self.app_flash.put(token);
+                        Err(ErrorCode::NOMEM)
+                    }
+                };
             }
             self.app_flash.put(token);
         }
-        match self.loader_driver.take_unused_flash(address, length) {
+        match self.loader_driver.take_unused_flash(start, end - start) {
             Some(token) => {
-                self.writing.put((token, false));
-                Ok(())
+                self.in_flight.set(false);
+                Ok((token, address - start))
             }
             None => Err(ErrorCode::NOMEM),
         }
     }
 
-    /// The write that `begin_write` prepared for is over (or never started):
-    /// put the token back where it came from.
-    fn end_write(&self) {
-        if let Some((token, is_app_flash)) = self.writing.take() {
-            if is_app_flash && self.process_metadata.is_some() && self.app_flash.is_none() {
+    /// The token that `begin_write` handed out is back from the flash
+    /// driver (or never went): put it back where it came from.
+    fn end_write(&self, token: ProgrammableFlashToken) {
+        match self.in_flight.take() {
+            Some(true) if self.process_metadata.is_some() && self.app_flash.is_none() => {
                 self.app_flash.put(token);
-            } else {
+            }
+            _ => {
                 // A range borrowed from the pool, or the flash of an install
                 // that was abandoned while this write was in progress.
                 self.loader_driver.return_unused_flash(token);
@@ -411,23 +511,21 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
             }
         }
 
-        // The token for the range must be out of the pool, and so out of
-        // reach of any borrow, for as long as the write is in progress.
-        if let Err(e) = self.begin_write(physical_address, length) {
-            return Err((e, user_buffer));
-        }
+        // [send-to-writer] The token for the range moves to the flash
+        // driver with the write, and comes back in `write_token_done`. The
+        // driver derives the destination from the token; no address is
+        // passed.
+        let (token, token_offset) = match self.begin_write(physical_address, length) {
+            Ok(r) => r,
+            Err(e) => return Err((e, user_buffer)),
+        };
 
         // Take the buffer to write with.
         let buffer = user_buffer.take();
-        // TODO(strict-prov): [flash-hil] [send-to-writer] The write still
-        // goes by address through the nonvolatile storage HIL. Instead, split
-        // `[physical_address, +length)` off the token in `self.writing`, move
-        // that to the driver (which derives the address from the token and
-        // calls `start_write`), and get it back in `write_done`.
         self.flash_driver
-            .write(buffer, physical_address, length)
-            .map_err(|(e, buf)| {
-                self.end_write();
+            .write_token(token, token_offset, buffer, length)
+            .map_err(|(e, token, buf)| {
+                self.end_write(token);
                 (e, SubSliceMut::new(buf))
             })
     }
@@ -523,7 +621,7 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
     }
 }
 
-impl<'b, C: Chip, D: ProcessStandardDebug, F: NonvolatileStorage<'b>> DeferredCallClient
+impl<'b, C: Chip, D: ProcessStandardDebug, F: TokenFlash<'b>> DeferredCallClient
     for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn handle_deferred_call(&self) {
@@ -551,18 +649,24 @@ impl<'b, C: Chip, D: ProcessStandardDebug, F: NonvolatileStorage<'b>> DeferredCa
 }
 
 /// This is the callback client for the underlying physical storage driver.
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileStorage<'b>>
-    NonvolatileStorageClient for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
+    TokenFlashClient for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
-    fn read_done(&self, _buffer: &'static mut [u8], _length: usize) {
-        // We will never use this, but we need to implement this anyway.
-        unimplemented!();
-    }
-
-    fn write_done(&self, buffer: &'static mut [u8], length: usize) {
-        // TODO(strict-prov): [flash-hil] The token should arrive here from
-        // the driver, after `finish_write`.
-        self.end_write();
+    fn write_token_done(
+        &self,
+        result: Result<(), ErrorCode>,
+        token: ProgrammableFlashToken,
+        buffer: &'static mut [u8],
+        length: usize,
+    ) {
+        // The driver is done with the range: the token goes back to
+        // `app_flash` or the pool, and can be borrowed again.
+        self.end_write(token);
+        // The by-address HIL this replaced could not report a failed write
+        // either; the state machine has no path for it.
+        if result.is_err() && config::CONFIG.debug_load_processes {
+            debug!("Dynamic storage: flash write failed");
+        }
         match self.state.get() {
             State::AppWrite => {
                 self.state.set(State::AppWrite);
@@ -655,7 +759,7 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
 }
 
 /// Callback client for the async process loader
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileStorage<'b>>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
     ProcessLoadingAsyncClient for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn process_loaded(&self, result: Result<(), ProcessLoadError>) {
@@ -672,7 +776,7 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
 }
 
 /// Storage interface exposed to the app_loader capsule
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileStorage<'b>>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
     DynamicBinaryStore for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn set_storage_client(&self, client: &'static dyn DynamicBinaryStoreClient) {
@@ -885,7 +989,7 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
 }
 
 /// Loading interface exposed to the app_loader capsule
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileStorage<'b>>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
     DynamicProcessLoad for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn set_load_client(&self, client: &'static dyn DynamicProcessLoadClient) {
@@ -902,7 +1006,7 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
                 let result = match self.app_flash.take() {
                     Some(flash) => self
                         .loader_driver
-                        .load_new_process_binary(flash)
+                        .load_new_process_binary(self.trim_app_flash(flash))
                         .or(Err(ErrorCode::FAIL)),
                     None => Err(ErrorCode::FAIL),
                 };
@@ -915,7 +1019,7 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
 }
 
 /// Loading interface exposed to the app_loader capsule
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileStorage<'b>>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
     DynamicProcessUnload for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn set_unload_client(&self, client: &'static dyn DynamicProcessUnloadClient) {
@@ -964,7 +1068,7 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
 }
 
 /// Uninstall interface exposed to the app_loader capsule
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileStorage<'b>>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
     DynamicProcessUninstall for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn set_uninstall_client(&self, client: &'static dyn DynamicProcessUninstallClient) {

@@ -22,43 +22,42 @@
 //! ));
 //! ```
 
-use capsules_extra::nonvolatile_to_pages::NonvolatileToPages;
 use core::mem::MaybeUninit;
 use kernel::component::Component;
 use kernel::deferred_call::DeferredCallClient;
 use kernel::dynamic_binary_storage::SequentialDynamicBinaryStorage;
-use kernel::hil;
+use kernel::hil::token_flash::TokenFlash;
 use kernel::platform::chip::Chip;
 use kernel::process::ProcessStandardDebug;
 use kernel::process::SequentialProcessLoaderMachine;
 
-pub type NVPages<F> = capsules_extra::nonvolatile_to_pages::NonvolatileToPages<'static, F>;
+/// SCRATCH [flash-hil]: dynamic binary storage writes through flash tokens,
+/// so the flash driver itself is the storage type; there is no
+/// `NonvolatileToPages` in between any more. (The name is kept so that
+/// boards' type aliases did not have to change.)
+pub type NVPages<F> = F;
 
 // Setup static space for the objects.
 #[macro_export]
 macro_rules! sequential_binary_storage_component_static {
     ($F:ty, $C:ty, $D:ty $(,)?) => {{
-        let page = kernel::static_buf!(<$F as kernel::hil::flash::Flash>::Page);
-        let ntp = kernel::static_buf!(
-            capsules_extra::nonvolatile_to_pages::NonvolatileToPages<'static, $F>
-        );
         let pl = kernel::static_buf!(
             kernel::dynamic_binary_storage::SequentialDynamicBinaryStorage<
                 'static,
                 'static,
                 $C,
                 $D,
-                capsules_extra::nonvolatile_to_pages::NonvolatileToPages<'static, $F>,
+                $F,
             >
         );
         let buffer = kernel::static_buf!([u8; kernel::dynamic_binary_storage::BUF_LEN]);
 
-        (page, ntp, pl, buffer)
+        (pl, buffer)
     }};
 }
 
 pub struct SequentialBinaryStorageComponent<
-    F: 'static + hil::flash::Flash + hil::flash::HasClient<'static, NonvolatileToPages<'static, F>>,
+    F: 'static + TokenFlash<'static>,
     C: Chip + 'static,
     D: ProcessStandardDebug + 'static,
 > {
@@ -67,11 +66,8 @@ pub struct SequentialBinaryStorageComponent<
     loader_driver: &'static SequentialProcessLoaderMachine<'static, C, D>,
 }
 
-impl<
-    F: 'static + hil::flash::Flash + hil::flash::HasClient<'static, NonvolatileToPages<'static, F>>,
-    C: 'static + Chip,
-    D: 'static + ProcessStandardDebug,
-> SequentialBinaryStorageComponent<F, C, D>
+impl<F: 'static + TokenFlash<'static>, C: 'static + Chip, D: 'static + ProcessStandardDebug>
+    SequentialBinaryStorageComponent<F, C, D>
 {
     pub fn new(
         board_kernel: &'static kernel::Kernel,
@@ -86,52 +82,29 @@ impl<
     }
 }
 
-impl<
-    F: 'static + hil::flash::Flash + hil::flash::HasClient<'static, NonvolatileToPages<'static, F>>,
-    C: 'static + Chip,
-    D: 'static + ProcessStandardDebug,
-> Component for SequentialBinaryStorageComponent<F, C, D>
+impl<F: 'static + TokenFlash<'static>, C: 'static + Chip, D: 'static + ProcessStandardDebug>
+    Component for SequentialBinaryStorageComponent<F, C, D>
 {
     type StaticInput = (
-        &'static mut MaybeUninit<<F as hil::flash::Flash>::Page>,
-        &'static mut MaybeUninit<NonvolatileToPages<'static, F>>,
-        &'static mut MaybeUninit<
-            SequentialDynamicBinaryStorage<'static, 'static, C, D, NonvolatileToPages<'static, F>>,
-        >,
+        &'static mut MaybeUninit<SequentialDynamicBinaryStorage<'static, 'static, C, D, F>>,
         &'static mut MaybeUninit<[u8; kernel::dynamic_binary_storage::BUF_LEN]>,
     );
-    type Output = &'static SequentialDynamicBinaryStorage<
-        'static,
-        'static,
-        C,
-        D,
-        NonvolatileToPages<'static, F>,
-    >;
+    type Output = &'static SequentialDynamicBinaryStorage<'static, 'static, C, D, F>;
 
     fn finalize(self, static_buffer: Self::StaticInput) -> Self::Output {
         let buffer = static_buffer
-            .3
+            .1
             .write([0; kernel::dynamic_binary_storage::BUF_LEN]);
 
-        let flash_pagebuffer = static_buffer
-            .0
-            .write(<F as hil::flash::Flash>::Page::default());
-
-        let nv_to_page = static_buffer
-            .1
-            .write(NonvolatileToPages::new(self.nv_flash, flash_pagebuffer));
-        hil::flash::HasClient::set_client(self.nv_flash, nv_to_page);
-
-        let dynamic_binary_storage = static_buffer.2.write(SequentialDynamicBinaryStorage::new(
+        let dynamic_binary_storage = static_buffer.0.write(SequentialDynamicBinaryStorage::new(
             self.board_kernel,
-            nv_to_page,
+            self.nv_flash,
             self.loader_driver,
             buffer,
         ));
-        hil::nonvolatile_storage::NonvolatileStorage::set_client(
-            nv_to_page,
-            dynamic_binary_storage,
-        );
+        // The token for each write travels to the flash driver and comes
+        // back in this callback.
+        self.nv_flash.set_token_client(dynamic_binary_storage);
         self.loader_driver
             .set_runtime_client(dynamic_binary_storage);
         dynamic_binary_storage.register();

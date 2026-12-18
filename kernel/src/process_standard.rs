@@ -513,8 +513,8 @@ pub struct ProcessStandard<'a, C: 'static + Chip, D: 'static + ProcessStandardDe
     /// write through the app flash driver. It is absent while a writer has
     /// it (`take_flash_app` / `return_flash_app`).
     ///
-    /// TODO(strict-prov): [appflash-take] The app flash driver should take
-    /// this token to write the region, rather than writing by address.
+    /// [appflash-take]: the app flash driver takes it through
+    /// `Process::take_programmable_flash`.
     ///
     /// [two-sections]: this range includes the TBF footers (and so the data
     /// of `credential`). They are deliberately NOT a third, read-only
@@ -874,6 +874,21 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
             State::Terminated | State::Faulted => self.take_all_flash(),
             _ => None,
         }
+    }
+
+    fn take_programmable_flash(
+        &self,
+        _cap: &dyn crate::capabilities::ProcessFlashTakeCapability,
+    ) -> Option<ProgrammableFlashToken> {
+        self.take_flash_app()
+    }
+
+    fn return_programmable_flash(
+        &self,
+        token: ProgrammableFlashToken,
+        _cap: &dyn crate::capabilities::ProcessFlashTakeCapability,
+    ) -> Result<(), ProgrammableFlashToken> {
+        self.return_flash_app(token)
     }
 
     fn get_restart_count(&self) -> usize {
@@ -2899,17 +2914,15 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// Take the token for the programmable section of the process's flash,
     /// to move it to a writer. The process's flash addresses stay valid.
     ///
-    /// TODO(strict-prov): [appflash-take] [split-sections] Nothing calls
-    /// this yet. The process must not run until `return_flash_app`; today
-    /// only `reset` checks that.
-    #[allow(dead_code)]
+    /// TODO(strict-prov): [split-sections] The process must not run until
+    /// `return_flash_app`; today only `reset` checks that
+    /// (`has_all_flash`).
     pub(crate) fn take_flash_app(&self) -> Option<ProgrammableFlashToken> {
         self.flash_app.take()
     }
 
     /// Give back the token from `take_flash_app`. Returns the token if it is
     /// not exactly the process's programmable section.
-    #[allow(dead_code)]
     pub(crate) fn return_flash_app(
         &self,
         token: ProgrammableFlashToken,

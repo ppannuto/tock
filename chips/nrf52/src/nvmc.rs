@@ -11,7 +11,10 @@ use core::ops::{Index, IndexMut};
 use kernel::ErrorCode;
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
 use kernel::hil;
+use kernel::hil::token_flash::{TokenFlash, TokenFlashClient};
+use kernel::process_flash::{ProgrammableFlashToken, WritingFlashToken};
 use kernel::utilities::StaticRef;
+use kernel::utilities::cells::MapCell;
 use kernel::utilities::cells::OptionalCell;
 use kernel::utilities::cells::TakeCell;
 use tock_registers_v0::interfaces::{Readable, Writeable};
@@ -185,6 +188,7 @@ pub enum FlashState {
     Read,  // Performing a read operation.
     Write, // Performing a write operation.
     Erase, // Performing an erase operation.
+    TokenWrite, // SCRATCH [flash-hil]: a write through a flash token is done.
 }
 
 pub struct Nvmc {
@@ -193,6 +197,19 @@ pub struct Nvmc {
     buffer: TakeCell<'static, NrfPage>,
     state: Cell<FlashState>,
     deferred_call: DeferredCall,
+    /// SCRATCH [flash-hil]: client of the token write path.
+    token_client: OptionalCell<&'static dyn TokenFlashClient>,
+    /// RAM copy of the page being rewritten by the token write path.
+    token_page: TakeCell<'static, NrfPage>,
+    /// A finished token write, waiting for its callback: the result, the
+    /// token (already back from the `Writing` mode), the buffer and the
+    /// length.
+    token_done: MapCell<(
+        Result<(), ErrorCode>,
+        ProgrammableFlashToken,
+        &'static mut [u8],
+        usize,
+    )>,
 }
 
 impl Nvmc {
@@ -203,7 +220,73 @@ impl Nvmc {
             buffer: TakeCell::empty(),
             state: Cell::new(FlashState::Ready),
             deferred_call: DeferredCall::new(),
+            token_client: OptionalCell::empty(),
+            token_page: TakeCell::empty(),
+            token_done: MapCell::empty(),
         }
+    }
+
+    /// SCRATCH [flash-hil]: give the token write path the page of RAM it
+    /// needs to rewrite partial pages. Without it, `write_token` fails.
+    pub fn set_token_page_buffer(&self, page: &'static mut NrfPage) {
+        self.token_page.replace(page);
+    }
+
+    /// Rewrite the pages of `writing`'s range that overlap
+    /// `[offset, offset + data.len())`, so that this range holds `data` and
+    /// the rest of those pages is unchanged. The caller has checked that
+    /// those pages lie within the token's range.
+    ///
+    /// Every pointer comes from the token. The page address that goes into
+    /// the ERASEPAGE register is only an address (`addr()`, no provenance
+    /// needed): the controller, not Rust code, dereferences it.
+    fn rewrite_pages(
+        &self,
+        writing: &WritingFlashToken,
+        offset: usize,
+        data: &[u8],
+        page: &mut NrfPage,
+    ) -> Result<(), ErrorCode> {
+        let base = writing.as_mut_ptr().addr();
+        let start = base + offset;
+        let end = start + data.len();
+        let mut page_addr = start - start % PAGE_SIZE;
+        while page_addr < end {
+            let page_offset = page_addr - base;
+            // What the page holds now, through the token.
+            writing
+                .read_volatile_bytes(page_offset, &mut page.0)
+                .or(Err(ErrorCode::FAIL))?;
+            let blank = page.0.iter().all(|b| *b == 0xFF);
+
+            // Overlay the part of `data` that falls into this page.
+            let from = core::cmp::max(start, page_addr);
+            let to = core::cmp::min(end, page_addr + PAGE_SIZE);
+            page.0[from - page_addr..to - page_addr]
+                .copy_from_slice(&data[from - start..to - start]);
+
+            if !blank {
+                self.registers.config.write(Configuration::WEN::Een);
+                self.registers
+                    .erasepage
+                    .write(ErasePage::ERASEPAGE.val(page_addr as u32));
+                while !self.registers.ready.is_set(Ready::READY) {}
+            }
+
+            self.registers.config.write(Configuration::WEN::Wen);
+            for (i, word) in page.0.chunks_exact(4).enumerate() {
+                let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                // A word of all ones is what the erase left there.
+                if word != 0xFFFF_FFFF {
+                    writing
+                        .write_volatile_word(page_offset + i * 4, word)
+                        .or(Err(ErrorCode::FAIL))?;
+                    while !self.registers.ready.is_set(Ready::READY) {}
+                }
+            }
+            page_addr += PAGE_SIZE;
+        }
+        Ok(())
     }
 
     /// Configure the NVMC to allow writes to flash.
@@ -252,6 +335,15 @@ impl Nvmc {
                 self.client.map(|client| {
                     client.erase_complete(Ok(()));
                 });
+            }
+            FlashState::TokenWrite => {
+                if let Some((result, token, buffer, length)) = self.token_done.take() {
+                    // With no client the token is dropped: its range is
+                    // leaked, which is safe.
+                    self.token_client.map(|client| {
+                        client.write_token_done(result, token, buffer, length);
+                    });
+                }
             }
             _ => {}
         }
@@ -390,6 +482,71 @@ impl hil::flash::Flash for Nvmc {
 
     fn erase_page(&self, page_number: usize) -> Result<(), ErrorCode> {
         self.erase_page(page_number)
+    }
+}
+
+/// SCRATCH [flash-hil]: the token write path.
+impl TokenFlash<'static> for Nvmc {
+    fn set_token_client(&self, client: &'static dyn TokenFlashClient) {
+        self.token_client.set(client);
+    }
+
+    fn write_granularity(&self) -> usize {
+        PAGE_SIZE
+    }
+
+    fn write_token(
+        &self,
+        token: ProgrammableFlashToken,
+        offset: usize,
+        buffer: &'static mut [u8],
+        length: usize,
+    ) -> Result<(), (ErrorCode, ProgrammableFlashToken, &'static mut [u8])> {
+        // The by-page HIL shares the state and the deferred call.
+        if self.state.get() != FlashState::Ready {
+            return Err((ErrorCode::BUSY, token, buffer));
+        }
+        // The write must be within the token's range, and so must every
+        // page it touches: those are erased as a whole.
+        let valid = length > 0
+            && length <= buffer.len()
+            && offset
+                .checked_add(length)
+                .is_some_and(|end| end <= token.len())
+            && {
+                let start = token.addr() + offset;
+                let end = start + length;
+                start - start % PAGE_SIZE >= token.addr()
+                    && end.next_multiple_of(PAGE_SIZE) <= token.end_addr()
+            };
+        if !valid {
+            return Err((ErrorCode::INVAL, token, buffer));
+        }
+        let Some(page) = self.token_page.take() else {
+            return Err((ErrorCode::RESERVE, token, buffer));
+        };
+
+        // SAFETY: This crate only runs on Cortex-M4F cores.
+        let fence = unsafe { cortexm4f::dma_fence::CortexMDmaFence::new() };
+        let writing = token.start_write(fence);
+        let result = self.rewrite_pages(&writing, offset, &buffer[..length], page);
+        // Back to read-only, so that a stray bus write cannot program flash.
+        self.registers.config.write(Configuration::WEN::Ren);
+        // SAFETY: The NVMC halts the CPU while it erases or programs, and
+        // `rewrite_pages` saw READY (an MMIO read) after every operation it
+        // started, so the controller is idle and stays idle: it only acts on
+        // a write to ERASEPAGE or (in write mode, now off) to flash itself,
+        // and `rewrite_pages` kept no pointer from the token. The fence is
+        // the Cortex-M one; the "writer" here is this very CPU's bus writes
+        // plus the controller, which that fence orders correctly.
+        let token = unsafe { writing.finish_write(fence) };
+        self.token_page.replace(page);
+
+        // Call back from a deferred call, as for the by-page HIL.
+        self.token_done.put((result, token, buffer, length));
+        self.state.set(FlashState::TokenWrite);
+        self.deferred_call.set();
+        Ok(())
     }
 }
 

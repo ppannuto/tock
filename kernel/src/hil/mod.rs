@@ -39,6 +39,7 @@ pub mod spi;
 pub mod symmetric_encryption;
 pub mod text_screen;
 pub mod time;
+pub mod token_flash;
 pub mod touch;
 pub mod uart;
 pub mod usb;
