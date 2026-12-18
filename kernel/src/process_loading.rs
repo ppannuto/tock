@@ -1272,3 +1272,139 @@ impl<C: Chip, D: ProcessStandardDebug> crate::process_checker::ProcessCheckerMac
         self.deferred_call.set();
     }
 }
+
+#[cfg(test)]
+mod miri_tests {
+    extern crate std;
+
+    use super::*;
+    use std::vec::Vec;
+
+    const BASE: usize = 0x10000;
+
+    /// A TBF object of `len` bytes with only its first 8 bytes filled in.
+    fn tbf(header_len: u16, len: u32) -> Vec<u8> {
+        let mut v = std::vec![0xAA_u8; len as usize];
+        v[0..2].copy_from_slice(&2_u16.to_le_bytes());
+        v[2..4].copy_from_slice(&header_len.to_le_bytes());
+        v[4..8].copy_from_slice(&len.to_le_bytes());
+        v
+    }
+    fn padding(len: u32) -> Vec<u8> {
+        tbf(PADDING_TBF_HEADER_LENGTH as u16, len)
+    }
+    fn binary(len: u32) -> Vec<u8> {
+        tbf(64, len)
+    }
+    fn erased(len: usize) -> Vec<u8> {
+        std::vec![0xFF_u8; len]
+    }
+
+    /// Place an app in one pool range at `BASE`. `at_bank_end` is whether the
+    /// range runs to the end of the flash bank.
+    fn place(
+        range: &[Vec<u8>],
+        at_bank_end: bool,
+        app_size: usize,
+    ) -> Option<(usize, PaddingRequirement, usize, usize)> {
+        let bytes = range.concat();
+        let bank_end = BASE + bytes.len() + if at_bank_end { 0 } else { 0x1000 };
+        let mut best = None;
+        find_space_in_unused_range(BASE, &bytes, bank_end, app_size, &mut best);
+        best
+    }
+
+    fn check(
+        got: Option<(usize, PaddingRequirement, usize, usize)>,
+        want: (usize, PaddingRequirement, usize, usize),
+    ) {
+        let got = got.unwrap();
+        assert_eq!((got.0, got.2, got.3), (want.0, want.2, want.3));
+        assert!(got.1 == want.1);
+    }
+
+    #[test]
+    fn place_in_never_used_flash() {
+        // All of flash is unused: no padding at all.
+        check(
+            place(&[erased(0x1000)], true, 0x400),
+            (BASE, PaddingRequirement::None, BASE, BASE + 0x1000),
+        );
+        // After a binary that is installed but not loaded, the new app is
+        // aligned, and the hole before it needs a padding app.
+        check(
+            place(&[binary(0x300), erased(0xD00)], true, 0x400),
+            (
+                BASE + 0x400,
+                PaddingRequirement::PrePad,
+                BASE + 0x300,
+                BASE + 0x1000,
+            ),
+        );
+        // The same, but something lives after this range: the rest of the
+        // range must become a padding app too.
+        check(
+            place(&[binary(0x300), erased(0xD00)], false, 0x400),
+            (
+                BASE + 0x400,
+                PaddingRequirement::PreAndPostPad,
+                BASE + 0x300,
+                BASE + 0x1000,
+            ),
+        );
+        // Does not fit.
+        assert!(place(&[erased(0x1000)], true, 0x2000).is_none());
+        assert!(place(&[binary(0x1000)], true, 0x400).is_none());
+    }
+
+    #[test]
+    fn place_in_padding() {
+        // Exactly fills a padding app.
+        check(
+            place(&[padding(0x400)], false, 0x400),
+            (BASE, PaddingRequirement::None, BASE, BASE + 0x400),
+        );
+        // Adjacent padding apps form one free run; what is left over is
+        // padded.
+        check(
+            place(&[padding(0x200), padding(0x600)], false, 0x400),
+            (BASE, PaddingRequirement::PostPad, BASE, BASE + 0x800),
+        );
+        // A binary that is not loaded is not free, and ends the run.
+        check(
+            place(
+                &[binary(0x400), padding(0x400), binary(0x400)],
+                false,
+                0x400,
+            ),
+            (
+                BASE + 0x400,
+                PaddingRequirement::None,
+                BASE + 0x400,
+                BASE + 0x800,
+            ),
+        );
+        assert!(
+            place(
+                &[padding(0x200), binary(0x200), padding(0x200)],
+                false,
+                0x400
+            )
+            .is_none()
+        );
+        // Padding followed by never-used flash is one run.
+        check(
+            place(&[padding(0x200), erased(0x600)], true, 0x400),
+            (BASE, PaddingRequirement::None, BASE, BASE + 0x800),
+        );
+        // A leftover too small for a padding header rules the spot out.
+        assert!(place(&[padding(0x408)], false, 0x400).is_none());
+        // A padding app whose header says it extends past the pool's range
+        // is not trusted.
+        assert!(place(&[padding(0x800)[..0x400].to_vec()], false, 0x400).is_none());
+        // A zero-length object must not hang the walk.
+        let mut zero_length = padding(8);
+        zero_length[4..8].copy_from_slice(&0_u32.to_le_bytes());
+        assert!(place(&[zero_length, erased(0x400)], true, 0x100).is_none());
+    }
+}
