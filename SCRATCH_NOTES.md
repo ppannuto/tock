@@ -14,6 +14,93 @@ not rely on cwd (the session's cwd is a DIFFERENT worktree of the same repo).
 Base: #5431 tip `7f9003a3a` + the three #5430 commits cherry-picked (imix /
 stm32f3 / opentitan no longer overlap app flash and storage).
 
+## Coordinator summary (2026-12-17, written after phase 6)
+
+Outcome: every `TODO(strict-prov)` is resolved or reduced to a `TODO(scratch)`.
+Nothing in the roadmap was unbuildable; several gaps are not covered by it.
+
+Verification by the coordinator (separate checkout, safe tockloader wrapper):
+QEMU `an386_appload` 4/4 and `qemu_rv32_virt` 6/6 passed at each of
+`7353cf243` (p1), `a9cc49ae9` (p2+3), `5fa6d2f47` (p4), `f1bde9881` (p5),
+`8acda8bbc` (p6). Miri/build/clippy results are the agents' reports, not
+re-run by the coordinator.
+
+Compiled only, never run: nRF52 NVMC token write path; `MuxTokenFlash`;
+app flash driver token path; process-loses-flash / deferred restart; x86
+board; token-based synchronous loader (the rv32 suite builds
+`qemu_rv32_virt-test-ci`, which uses the async loader); probably the chunked
+hashing in the credential checkers (rv32 test-ci has a signature checker
+behind `checker_credentials_not_required`; unconfirmed that test apps carry
+credentials).
+
+Works well:
+- Root-plus-range tokens: split/merge/front-split/pool coalescing clean under
+  SB and TB.
+- Offset-based `TbfHeader` (no lifetime, accessors take bytes); no `unsafe`
+  in `libraries/`.
+- Pool for dynamic loading; `alias` gone; real dynamic load test passes.
+- "Not ready" for a process without its flash: no new state, no scheduler
+  change.
+- Syscall int->ptr: cortex-m SVC decode is a safe index into the lent flash
+  slice; no `expose_provenance` anywhere.
+- Read-only allow from claimed flash lends cells from the token root (fixes
+  the SB failure for that case).
+- x86 bounds macro (trap: must be `mov reg, offset sym`).
+
+Awkward:
+- Lending through `dyn Process` (`Option<F>`/`Option<R>` dance); `MapCell` /
+  `OptionalCell` are wrong for lendable tokens (`FlashTokenCell` added).
+- Checker handoff: signature is in the footers, outside the moved range, so an
+  extra transient slice is passed; binary has a "hole" during a check.
+- Every layer needs a token-carrying twin (flash HIL, virtualizers, page
+  adapter, digest HIL).
+- `unsafe` in `chips/` for `finish_write`; `DmaFence` is an odd fit for
+  CPU-driven flash writes.
+- Address-keyed interfaces (`DynamicBinaryStore`, app loader) force
+  `take(addr, len)` and token-guessing in the write path.
+- Cost: +4.4 kB `.text` an386 apploader, +7.3 kB nRF tutorial board; `enter`
+  lend ~0.8 kB (inlined per capsule call site); `get_command_permissions`
+  borrows flash on every filtered syscall.
+
+Problems the roadmap does not cover (ranked):
+1. Page granularity is an ownership question: erase units are pages, tokens
+   split at byte-granular TBF boundaries. Under "writer holds every page it
+   touches", dynamic install fails next to a live process sharing a page, and
+   the app flash driver cannot write an app's first page. Needs page-aligned
+   sections, writers taking neighbours' tokens, or an erase-and-restore
+   contract.
+2. By-address flash HILs still reach app flash (nRF NVMC, sam4l, storage
+   capsules above them; bounded only by board integers). With
+   [ctx-switch-borrow] holding `&[u8]` over a running process's flash, such a
+   write is language-level UB.
+3. Digest HIL wants `'static` buffers; needs a token-carrying buffer type in
+   every digest engine (scratch copies through 256 B of RAM).
+4. "Unused flash" is two things: the pool also holds installed-but-unloaded
+   binaries; free space is found by parsing TBF headers in pool ranges (an
+   untyped invariant). Needed `NUM_PROCS + 3` slots.
+5. No process teardown, and stranded tokens: zombie process structs; a checker
+   that never calls back, a stuck storage state machine or a full pool leaks
+   flash until reboot. Every async token-taking interface needs a cancel.
+6. Capsule reads of a flash-backed allow-ro buffer during that app's flash
+   write get `AlreadyInUse` and usually treat it as empty.
+7. OpenTitan OTBN keeps a second `'static` view of app flash: the one board
+   that does not convert mechanically (other 45 look mechanical; grep only).
+8. Process RAM has the identical problem, untouched.
+
+Design feedback:
+- [ctx-switch-borrow] is mostly a statement; nothing fails without the asm
+  operand, so the roadmap must mandate it. Its real consequence is item 2.
+- Drop `as_mut_ptr()` from the writing token's public API (whole-region
+  provenance); `write_volatile_*` + `addr()` sufficed for both drivers.
+- Make the two process tokens one type (`ProcessFlash { header, app }`);
+  adjacency is re-checked every switch today.
+- Decide what footers are: they sit in the programmable section, so the
+  accepted credential's bytes are app-writable.
+- `from_static_slice` cannot stay as a shim: breakable from safe code once a
+  board combines it with the token write path.
+- Synchronous loader: returning the unscanned tail to the board bought
+  nothing; return `()` or seed a board-owned pool.
+
 ## State of the scratch build (read this first)
 
 Written at the end of phase 6 for a reader who was not here. Everything
