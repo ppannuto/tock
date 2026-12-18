@@ -68,10 +68,7 @@ pub struct AppFlash<'a> {
     driver: &'a dyn hil::nonvolatile_storage::NonvolatileStorage<'a>,
     /// SCRATCH [appflash-take]: when set, writes go through the process's
     /// flash token and this driver, and `driver` is not used.
-    token_flash: OptionalCell<(
-        &'a dyn TokenFlash<'a>,
-        &'a dyn ProcessFlashTakeCapability,
-    )>,
+    token_flash: OptionalCell<(&'a dyn TokenFlash<'a>, &'a dyn ProcessFlashTakeCapability)>,
     apps: Grant<
         App,
         UpcallCount<{ upcall::COUNT }>,

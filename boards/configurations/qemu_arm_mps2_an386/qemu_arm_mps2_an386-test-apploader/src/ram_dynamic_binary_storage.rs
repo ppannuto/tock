@@ -13,8 +13,8 @@
 //! published from `boards/components` for other boards to depend on.
 
 use crate::ram_token_flash::RamTokenFlash;
-use cortexm4::dma_fence::CortexMDmaFence;
 use core::mem::MaybeUninit;
+use cortexm4::dma_fence::CortexMDmaFence;
 use kernel::component::Component;
 use kernel::deferred_call::DeferredCallClient;
 use kernel::dynamic_binary_storage::SequentialDynamicBinaryStorage;
@@ -69,7 +69,13 @@ impl<C: Chip + 'static, D: ProcessStandardDebug + 'static> Component
 {
     type StaticInput = (
         &'static mut MaybeUninit<
-            SequentialDynamicBinaryStorage<'static, 'static, C, D, RamTokenFlash<'static, CortexMDmaFence>>,
+            SequentialDynamicBinaryStorage<
+                'static,
+                'static,
+                C,
+                D,
+                RamTokenFlash<'static, CortexMDmaFence>,
+            >,
         >,
         &'static mut MaybeUninit<[u8; kernel::dynamic_binary_storage::BUF_LEN]>,
     );

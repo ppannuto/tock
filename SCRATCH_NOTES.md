@@ -225,6 +225,94 @@ what the next phase needs to know)
     driver. `writing` currently parks the WHOLE `app_flash` token for an app
     write; phase 4 should split off just `[physical_address, +length)`.
     Read "page granularity" under Design questions first.
+- Phase 4 ([flash-hil] scratch, [send-to-writer], [appflash-take]): DONE for
+  the representative boards. Every write of app flash on an386-apploader,
+  microbit_v2-test-dynamic-app-load, nrf52840dk-test-dynamic-app-load and
+  nrf52840dk-dynamic-apps-and-policies is made by a driver that holds the
+  token for the range, through a pointer from that token; the token comes
+  back in the completion callback.
+  NOT run: anything but compilation and Miri. The an386 path (RAM token
+  driver + dynamic storage) is what the coordinator's QEMU suite exercises
+  first. The nRF NVMC token path (page rewrite), `MuxTokenFlash`, the
+  grow/trim logic in dynamic storage (only active with a page-granular
+  driver) and the app flash driver's token path have ONLY been compiled.
+  No clippy run.
+  - New HIL `kernel::hil::token_flash::{TokenFlash, TokenFlashClient}`
+    (alongside `hil::flash` / `hil::nonvolatile_storage`, which are
+    untouched): `write_token(token: ProgrammableFlashToken, offset, buffer:
+    &'static mut [u8], length) -> Result<(), (ErrorCode, token, buffer)>`,
+    `write_token_done(result, token, buffer, length)`,
+    `write_granularity() -> usize`, `set_token_client`. Contract in the
+    module docs (driver touches only the token's range; every erase unit
+    the write overlaps must lie inside the token, else INVAL).
+  - `start_write(fence)` / `finish_write(fence)` are called by the DRIVER,
+    inside `write_token`; the HIL only moves `Programmable` tokens. New safe
+    helpers on `WritingFlashToken`: `write_volatile_bytes(offset, &[u8])`,
+    `write_volatile_word(offset, u32)`, `read_volatile_bytes(offset, &mut
+    [u8])` (bounds-checked; Miri-tested).
+  - Drivers: `chips/nrf52/src/nvmc.rs` (`impl TokenFlash<'static> for Nvmc`,
+    blocking page read-modify-erase-program, callback from the existing
+    deferred call, needs `set_token_page_buffer(&'static mut NrfPage)` from
+    the board; granularity 4096) and board-local
+    `qemu_arm_mps2_an386-test-apploader/src/ram_token_flash.rs`
+    (`RamTokenFlash<'a, F: DmaFence>`, granularity 1, holds no pointer or
+    address at all). The an386's by-address `RamNonvolatileStorage::new_at`
+    alias of app flash is gone (`AddressMode::Absolute` removed).
+    `capsules_core::virtualizers::virtual_token_flash::{MuxTokenFlash<N>,
+    TokenFlashUser<N>}` routes callbacks for N users, no queue (BUSY).
+  - Dynamic binary storage is generic over `F: TokenFlash` (was
+    `NonvolatileStorage`); `writing` field replaced by `in_flight:
+    OptionalCell<bool>`; `begin_write` returns `(token, offset)`, rounding
+    the write out to the driver's granularity and growing `app_flash` from
+    the pool when a page reaches outside it (`grow`); `load` trims it back
+    (`trim_app_flash`). `components::dynamic_binary_storage` no longer builds
+    a `NonvolatileToPages` (`NVPages<F>` is now just `F`).
+  - [appflash-take]: `capabilities::ProcessFlashTakeCapability`;
+    `Process::{take_programmable_flash, return_programmable_flash}(.., cap)`
+    (defaults: `None` / `Err(token)`), same names on `ProcessId`. `AppFlash`
+    keeps its constructor; `set_token_flash(&dyn TokenFlash, &dyn
+    ProcessFlashTakeCapability)` switches it to the token path (only the
+    microbit dynamic board calls it; `boards/microbit_v2` and anything else
+    using `AppFlash` still writes by address -- one `TODO(scratch)` in
+    `app_flash_driver.rs`).
+  - Builds: the six listed boards; `make allcheck` clean.
+  - Miri: 26 tests pass under Stacked and Tree Borrows (2 new in
+    `process_flash::miri_tests`: `token_travels_to_driver_and_back` = pool
+    -> holder -> `TokenFlash` driver writing through the `Writing` token ->
+    callback -> pool, with a neighbouring token borrowed throughout;
+    `writing_token_word_write`).
+  - Size (`.text`, `llvm-size -A`): an386 apploader 78764 -> 79252 (+488).
+    nrf52840dk-dynamic-apps-and-policies 171056 -> 172112 (+1056; includes
+    dropping one `NonvolatileToPages` instance). RAM on the nRF boards: one
+    4096 B `NrfPage` for the NVMC token path replaces the one the dynamic
+    storage's `NonvolatileToPages` had (net 0). On microbit dynamic,
+    `AppFlash` still owns its legacy `NonvolatileToPages` + page buffer,
+    now idle (4 KiB that a real conversion would drop).
+  - For phase 5:
+    - The hook is `ProcessStandard::has_all_flash()` (false while
+      `flash_app` is with a writer). Nothing but `reset()` consults it yet.
+      On the nRF the app flash write is SYNCHRONOUS inside the `command`
+      syscall and the token only comes back in the NVMC's deferred call, so
+      the check must be in the `do_process` loop (before every
+      `switch_to`), not only when the scheduler picks a process: a
+      scheduler whose `continue_process` ignores pending deferred calls
+      would resume the process straight after the syscall.
+    - "Process does not run while a section is away" IS compatible with the
+      app flash driver: the process is waiting for an upcall that is only
+      scheduled after `return_programmable_flash` (see
+      `AppFlash::write_token_done`). It does delay the process's other
+      upcalls (alarms) for the duration of the write.
+    - A process that faults while its token is away: `try_restart` ->
+      `terminate` -> `reset()` fails (FAIL) and the process is left
+      Terminated; nothing retries when the token returns.
+      `return_flash_app` is where a deferred restart would be triggered.
+    - `ProcessId::return_programmable_flash` finds the owner by flash range
+      over the whole process array, so it works for a stale `ProcessId`.
+    - [allow-ro-enter]: `AppFlash::copy_and_write` now ends its
+      `ReadOnlyProcessBuffer::enter` before it takes the token, so that
+      borrow and the write never overlap.
+    - [ctx-switch-borrow] must cope with `flash_app` being absent (refuse to
+      switch), since [appflash-take] really does empty the cell now.
 
 ## Decisions
 
@@ -307,6 +395,60 @@ what the next phase needs to know)
   and a spot is skipped if a leftover is too small (< 16 B) for a padding
   header. Upstream only looked between/after non-padding TBFs.
 
+- [phase 4] HIL shape: one write call that moves `(ProgrammableFlashToken,
+  offset, &'static mut [u8], length)` down and gets `(result, token, buffer,
+  length)` back; errors return the token synchronously. No read and no erase
+  operation: reads are borrows through tokens, and the only erase user
+  (uninstall) already "erases" by writing 0xFF buffers.
+- [phase 4] The DRIVER calls `start_write`/`finish_write` and owns the
+  fence; tokens cross the HIL in `Programmable` mode in both directions.
+  Reasons: the fence type is arch-specific (the NVMC builds
+  `cortexm4f::dma_fence::CortexMDmaFence` itself; the board-local RAM driver
+  is generic over `F: DmaFence`, like the virtio drivers), and
+  `finish_write`'s precondition ("the hardware is done, observed by an MMIO
+  read") can only be discharged where the READY register is. Both drivers
+  are blocking, so the token is `Writing` only inside `write_token`; between
+  completion and the deferred callback the driver just stores a
+  `Programmable` token.
+- [phase 4] PAGE GRANULARITY: the caller rounds, the driver refuses. The
+  token handed to a driver must cover every erase unit the write overlaps
+  (`write_granularity()`), and the driver may erase and restore bytes of the
+  token's range outside the write, but never touches anything outside the
+  token. Dynamic storage therefore takes page-rounded ranges from the pool
+  and GROWS the new app's token with the rest of a shared page when the pool
+  has it; if any byte of a page it must erase belongs to a process or
+  process binary, the write is refused (NOMEM). Rejected: "the driver
+  restores the neighbours' bytes" (see Design questions for why), and
+  program-without-erase (a padding header is later overwritten by an app
+  header: needs 0->1).
+- [phase 4] The WHOLE holding token plus an offset goes to the driver, not
+  a token split to exactly the bytes (or pages) written. An exact split
+  needs a three-way split and two merges per write, and two more cells in
+  the holder for the leftovers; nobody borrows the rest of `app_flash` (or
+  of a process's section) during a write anyway. Cost: the driver is
+  trusted with more flash than it needs for this write.
+- [phase 4] Safe volatile accessors on `WritingFlashToken` so that a
+  memory-mapped driver needs no `unsafe` for the data path. They are sound
+  for Rust (sole token, cannot be borrowed, `UnsafeCell` provenance); what a
+  bus write to flash does when the controller is not in write mode is the
+  chip's business.
+- [phase 4] NVMC: the token path is a second, parallel entry into the same
+  driver (own client slot, shares `state` and the deferred call, BUSY if a
+  by-page operation is pending). It gets its scratch page from the board
+  (`set_token_page_buffer`) because the by-page HIL has the client own the
+  page buffer and a token write has no such buffer.
+- [phase 4] `MuxTokenFlash` has no queue: BUSY and the token goes straight
+  back. A queue would have to store tokens, i.e. be one more owner.
+- [phase 4] [appflash-take]: the capsule takes the process's whole
+  programmable section, at the moment the write STARTS (not when it is
+  queued behind another app's write), and returns it before scheduling the
+  upcall. The return is addressed by flash range, not by `ProcessId`.
+  `AppFlash` holds the capability as `&'a dyn ProcessFlashTakeCapability`
+  so the type did not become generic (boards pass `&UnitStruct`).
+- [phase 4] `AppFlash` keeps the by-address path for boards that do not
+  call `set_token_flash` (imix, plain microbit_v2: their flash drivers have
+  no token path). Converting them is phase 6 material.
+
 ## Gotchas
 
 (append: implementation surprises, things the roadmap did not anticipate)
@@ -381,6 +523,39 @@ what the next phase needs to know)
   assertions and returns `None` without them; the pool and both process
   tokens are now behind it. No re-entrant use exists today, but a `debug!`
   of a process name from inside a header borrow would be one.
+
+- [phase 4] The flash virtualizer (`MuxFlash`/`FlashUser`) only speaks the
+  by-page HIL, so on the tutorial board dynamic storage now talks to the
+  NVMC directly while the isolated nonvolatile storage driver stays behind
+  the mux. They are serialized only by the NVMC answering BUSY. Every layer
+  between a token holder and the chip (virtualizers, `NonvolatileToPages`,
+  log/KV stores if they ever sit on app flash) needs a token-carrying twin.
+- [phase 4] By reading, upstream microbit_v2-test-dynamic-app-load sets TWO
+  `hil::flash` clients on the bare NVMC (the flash mux for the app flash
+  driver, then dynamic storage's `NonvolatileToPages`); the second wins, so
+  the app flash driver never got its callbacks there. Gone as a side effect:
+  dynamic storage no longer registers a by-page client.
+- [phase 4] Upstream `AppFlash` checks the range of a QUEUED write against
+  the buffer that was allowed at enqueue time, then writes up to 512 bytes
+  of whatever is allowed when the write is dequeued: an app can queue with
+  an empty buffer near the end of its flash and write past it. With the
+  token path the check is against the token at write time, so this is
+  closed by construction (the by-address path still has it). I dropped the
+  odd `app_buffer.len() != 512` condition on the queued path while unifying
+  the two copies of the code.
+- [phase 4] `arch/cortex-m4` did not re-export `cortexm::dma_fence` (m4f and
+  m33 do); added. The RAM driver needs a fence only because `start_write`
+  demands one.
+- [phase 4] Miri: a test callback must not free the `&'static mut` buffer
+  it receives as an argument (protected tag); free it after the call
+  returns.
+- [phase 4] `SequentialDynamicBinaryStorage::write_buffer` passes
+  `user_buffer.take()` + `length` down, i.e. always writes from the start of
+  the underlying buffer regardless of the `SubSliceMut` window
+  (pre-existing; kept).
+- [phase 4] `write_token_done` carries a `Result`, the old
+  `NonvolatileStorageClient::write_done` did not; the dynamic storage state
+  machine has no failure transition for it, so the error is only printed.
 
 ## Design questions / feedback
 
@@ -522,3 +697,147 @@ what the next phase needs to know)
 - [phase 2] Not done: `ProcessBinary` while a checker has the integrity
   region still cannot return its flash (`into_flash` gives `None` and leaks
   the footers) -- same root cause as phase 1's "hole" finding.
+- [phase 4] PAGE GRANULARITY IS AN OWNERSHIP QUESTION (biggest finding).
+  A flash controller erases whole pages, so the unit that is "being
+  written" is the page, while tokens are split at TBF boundaries (byte
+  granular: header/protected vs rest, app vs padding). The roadmap's "move
+  the token for the range to the writer" silently assumes those coincide.
+  Scratch rule: the writer gets a token covering whole pages or refuses.
+  Consequences found on these boards:
+  (a) Dynamic install fails (NOMEM from `begin_write`, then the usual
+      upstream mess: `setup` still returns Ok) whenever the new app or one
+      of its padding headers shares a page with a live process or a loaded
+      binary. Fine when every TBF is page-aligned and a multiple of the page
+      size (4 KiB+ power-of-two apps on nRF52), wrong for small apps. The
+      kernel's placement rule (`address % app_size == 0`) does not know the
+      page size.
+  (b) The app flash driver cannot write the page that contains the
+      header/protected region boundary -- i.e. the first page of every
+      app -- because that page is partly under the READ-ONLY `flash_header`
+      token, which by design never goes to a writer. Same for the last page
+      when the app end is not page-aligned. On the micro:bit this makes the
+      driver useless for apps smaller than two pages.
+  (c) The holder has to know the driver's granularity
+      (`write_granularity()`), and dynamic storage's "new app" token
+      temporarily owns flash that is not the new app (grown pages), which
+      the free-space walk in the loader then does not see.
+  A real design needs to pick one:
+  1. Page-aligned sections as a format/placement rule: programmable
+     section starts on a page boundary (the TBF tooling would have to pad the
+     protected region),
+     apps are page multiples, and the loader refuses or never creates
+     anything else. Then tokens and erase units coincide and "send the
+     token" is the whole story. Cheapest for the kernel, but it is a TBF /
+     tockloader contract change and wastes up to a page per app.
+  2. Writer takes the neighbours too: to rewrite a shared page the writer
+     must hold every token overlapping it -- including a process's
+     read-only header token, or another process's sections. That means
+     [split-sections] ("does not run while a section is away") spreads to
+     unrelated processes, read-only tokens must be lendable to a writer
+     under some new rule ("erase-and-restore" mode), and a holder needs a
+     way to ask a process it does not own for its tokens.
+  3. "Erase-and-restore is not a write": a driver contract that it may
+     erase and reprogram identical contents outside its token. Rejected
+     here. For Rust it is only sound if no reference to those bytes is live
+     across the operation and nothing reads them meanwhile -- a global
+     "nobody is inside `with_bytes` right now" argument (true today because
+     flash drivers run from syscalls / deferred calls with the CPU stalled,
+     false the moment a write is started from inside a borrow, which is
+     exactly what the Miri round-trip test does with the neighbour). It is
+     also precisely the reasoning tokens exist to replace, and the driver
+     would need a pointer with provenance outside its token (the root
+     pointer happens to have it -- nothing but convention stops a driver
+     using `as_mut_ptr().sub(n)` today; see below).
+- [phase 4] Tokens do not confine the WRITER. `as_mut_ptr()` is derived
+  from the region root, so it has provenance for the whole claimed region;
+  "the driver only writes its token's range" is a contract, not something
+  the type or Miri enforces. The safe `write_volatile_*` helpers are
+  bounds-checked, so a driver that uses only those IS confined -- an
+  argument for making them the only way to write memory-mapped flash and
+  dropping `as_mut_ptr` from the public API (keep `addr()` for controller
+  registers).
+- [phase 4] ADDRESS vs POINTER at the hardware boundary. NVMC: ERASEPAGE
+  takes the page address as an integer -- `token.addr() + offset`, no
+  provenance needed, the controller dereferences it. Programming is a CPU
+  bus write to the flash address itself -- that needs a real pointer with
+  provenance for those bytes (`write_volatile_word`). Reading back for the
+  page copy also needs the pointer. A controller that takes address AND
+  data through registers (not checked which of Tock's chips do) would need
+  `addr()` and nothing else, and then the token is purely an ownership
+  proof. The roadmap should say that drivers get BOTH: an address for
+  registers and bounds-checked volatile accessors for bus writes, and never
+  a raw pointer.
+- [phase 4] `unsafe` in `chips/`. With the safe accessors the NVMC token
+  path has exactly two `unsafe` uses: constructing the fence
+  (`CortexMDmaFence::new()` is `unsafe`) and `finish_write`. The first goes
+  away if the board passes the fence in (but then `Nvmc` becomes generic
+  over `F: DmaFence`, which touches every nRF board's types). The second is
+  inherent: only the driver knows the controller is idle. A safe
+  alternative for BLOCKING, CPU-driven writers would be a closure API,
+  `token.write_with(fence, |w: &Writer| ...) -> token`, where `Writer`
+  offers only the bounds-checked accessors: the kernel can then issue both
+  fences itself. That is still not sound in general -- "the closure
+  returned" does not prove the controller finished programming -- unless
+  the chip asserts it (a marker trait or capability "this controller stalls
+  the CPU / I polled READY"). Asynchronous (interrupt-completed, or DMA)
+  writers keep needing `unsafe finish_write`, same as `DmaSliceMut::take`.
+- [phase 4] Is `DmaFence` even the right thing for CPU-driven flash writes?
+  The "writer" in both converted drivers is this CPU doing volatile bus
+  writes; there is no second agent whose view of memory needs ordering.
+  `start_write(fence)` forced a fence type parameter into a RAM driver.
+  Possibly two entry points: `start_write(fence)` for controllers that
+  write on their own, and a fence-free one for volatile CPU writes.
+- [phase 4] The by-address HILs can still reach app flash. `hil::flash`
+  takes any page number and the NVMC turns it into a pointer with an
+  int-to-ptr cast (`(page_number * PAGE_SIZE) as *const u8`, untouched: it
+  serves non-app flash). Nothing stops a by-page client being configured
+  onto app flash pages, and then tokens guarantee nothing. A real design
+  has to bound the legacy path: e.g. the chip driver is told the claimed
+  app region and refuses by-page operations inside it, or non-app flash
+  gets claimed regions/tokens too (which also removes those casts).
+- [phase 4] [appflash-take] lifecycle.
+  - Compatible with [split-sections]? Yes, see handoff; the one thing to
+    get right is that the token comes home BEFORE the upcall is scheduled.
+  - Process faults / is restarted while the token is away: `reset()`
+    refuses, the process stays Terminated, and no one retries. Needs a
+    "restart pending until flash is back" state, or the return path must
+    kick the restart.
+  - Process is removed (dynamic unload) while the token is away:
+    `release_flash` returns `None`, so the header token stays in the zombie
+    struct forever, and when the writer finishes,
+    `return_programmable_flash` finds no owner and the capsule can only
+    drop the token (leak, with a debug message). A capsule cannot reach the
+    pool. Needs one of: unload refuses/defers while a section is away; a
+    kernel-level "return to owner, else to the pool" that capsules can
+    call; or the roadmap's writer handing tokens back to whoever lent them
+    through a kernel object rather than to the process.
+  - Who may take? One capability lets its holder take ANY process's
+    programmable section at any time. The capsule only does so on that
+    process's request, but the capability does not say that. A narrower
+    shape: the grant/`ProcessId` of the calling process inside `command`
+    yields the token (no capability, but only "your own flash, while you
+    are in a syscall").
+  - Sub-range vs whole section: whole section travels (see Decisions and
+    the page finding); so while one 512-byte write is in flight the whole
+    programmable section, i.e. nearly all of the app's code, is unreadable
+    by the kernel and the process cannot run.
+- [phase 4] Nothing ties the token a driver returns to the one it was
+  given (same as phase 1's policy finding). Dynamic storage keeps a flag
+  (`in_flight`) to know whether a returning token is the new app's or a
+  pool range, and trusts the driver. `MuxTokenFlash` trusts it too.
+- [phase 4] Every async token interface needs an answer for "no client" /
+  "driver never calls back": both drivers and the mux drop the token if
+  there is no client to return it to. Fine as a leak, but it is the same
+  stranded-token shape as phase 3's list, now one layer lower.
+- [phase 4] Failure semantics are undefined: if the NVMC path fails after
+  the erase, the token still comes back as `Programmable` and borrowable,
+  with partly erased contents (including "restored" bytes that were not
+  restored). Sound, but the holder cannot tell what it holds. Power loss
+  mid-rewrite is the same problem and predates tokens.
+- [phase 4] Memory-mapped only. The whole token model (root pointer,
+  `with_bytes`) assumes app flash is addressable memory. Nothing here helps
+  a board whose apps live behind a bus (external flash, copied to RAM).
+- [phase 4] `DynamicBinaryStore` still speaks offsets/addresses; the
+  token-shaped API suggested in phase 3 was not attempted. With page
+  rounding it would be more awkward, not less: the caller would hold "the
+  app's token" but writes need "the app's token grown to page boundaries".

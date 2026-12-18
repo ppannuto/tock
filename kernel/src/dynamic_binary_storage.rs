@@ -649,8 +649,8 @@ impl<'b, C: Chip, D: ProcessStandardDebug, F: TokenFlash<'b>> DeferredCallClient
 }
 
 /// This is the callback client for the underlying physical storage driver.
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
-    TokenFlashClient for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>> TokenFlashClient
+    for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn write_token_done(
         &self,
@@ -776,8 +776,8 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>
 }
 
 /// Storage interface exposed to the app_loader capsule
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
-    DynamicBinaryStore for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>> DynamicBinaryStore
+    for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn set_storage_client(&self, client: &'static dyn DynamicBinaryStoreClient) {
         self.storage_client.set(client);
@@ -989,8 +989,8 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>
 }
 
 /// Loading interface exposed to the app_loader capsule
-impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>>
-    DynamicProcessLoad for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
+impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: TokenFlash<'b>> DynamicProcessLoad
+    for SequentialDynamicBinaryStorage<'_, 'b, C, D, F>
 {
     fn set_load_client(&self, client: &'static dyn DynamicProcessLoadClient) {
         self.load_client.set(client);

@@ -1014,4 +1014,208 @@ mod miri_tests {
         assert!(bank.insert(region.into_programmable(&Cap)).is_ok());
         assert_eq!(ranges(&bank, base), [(0, 8)]);
     }
+
+    use crate::ErrorCode;
+    use crate::hil::token_flash::{TokenFlash, TokenFlashClient};
+    use core::cell::{Cell, RefCell};
+
+    /// A token flash driver for the simulated flash: the write happens in
+    /// `write_token`, the callback when the test calls `complete`.
+    struct FakeFlash<'a> {
+        fence: TestFence<'a>,
+        client: Cell<Option<&'a dyn TokenFlashClient>>,
+        done: RefCell<Option<(ProgrammableFlashToken, &'static mut [u8], usize)>>,
+    }
+
+    impl<'a> TokenFlash<'a> for FakeFlash<'a> {
+        fn set_token_client(&self, client: &'a dyn TokenFlashClient) {
+            self.client.set(Some(client));
+        }
+
+        fn write_granularity(&self) -> usize {
+            1
+        }
+
+        fn write_token(
+            &self,
+            token: ProgrammableFlashToken,
+            offset: usize,
+            buffer: &'static mut [u8],
+            length: usize,
+        ) -> Result<(), (ErrorCode, ProgrammableFlashToken, &'static mut [u8])> {
+            if offset + length > token.len() {
+                return Err((ErrorCode::INVAL, token, buffer));
+            }
+            let writing = token.start_write(self.fence);
+            // Out of range: refused, nothing written.
+            assert!(writing.write_volatile_bytes(writing.len(), &[0]).is_err());
+            assert!(
+                writing
+                    .read_volatile_bytes(writing.len(), &mut [0])
+                    .is_err()
+            );
+            writing
+                .write_volatile_bytes(offset, &buffer[..length])
+                .unwrap();
+            let mut readback = [0; 1];
+            writing.read_volatile_bytes(offset, &mut readback).unwrap();
+            assert_eq!(readback[0], buffer[0]);
+            // SAFETY: The write above is complete, and no pointer from the
+            // token is left. `TestFence` is valid for this simulated driver.
+            let token = unsafe { writing.finish_write(self.fence) };
+            *self.done.borrow_mut() = Some((token, buffer, length));
+            Ok(())
+        }
+    }
+
+    impl FakeFlash<'_> {
+        fn complete(&self) {
+            let (token, buffer, length) = self.done.borrow_mut().take().unwrap();
+            self.client
+                .get()
+                .unwrap()
+                .write_token_done(Ok(()), token, buffer, length);
+        }
+    }
+
+    /// Holds a pool, as dynamic binary storage does through the loader: it
+    /// takes the range to write out of the pool, moves it to the driver, and
+    /// puts it back when the driver returns it.
+    struct Holder<'a, 'b> {
+        bank: &'a FlashBank<'b>,
+        flash: &'a FakeFlash<'a>,
+        done: Cell<bool>,
+        /// The allocation behind the `'static` buffer that is with the
+        /// driver, to free it when it comes back.
+        buffer: Cell<*mut [u8]>,
+    }
+
+    impl Holder<'_, '_> {
+        fn write(&self, addr: usize, data: &[u8]) -> Result<(), ErrorCode> {
+            let token = self.bank.take(addr, data.len()).ok_or(ErrorCode::NOMEM)?;
+            let raw = std::boxed::Box::into_raw(std::boxed::Box::<[u8]>::from(data));
+            self.buffer.set(raw);
+            // SAFETY: `raw` is a live allocation that nothing else uses
+            // until `free_buffer`.
+            let buffer: &'static mut [u8] = unsafe { &mut *raw };
+            let result = self
+                .flash
+                .write_token(token, 0, buffer, data.len())
+                .map_err(|(e, token, _buffer)| {
+                    assert!(self.bank.insert(token).is_ok());
+                    e
+                });
+            if result.is_err() {
+                self.free_buffer();
+            }
+            result
+        }
+
+        /// Free the buffer of the last write, once the driver has returned
+        /// it (and the function it was returned to has itself returned).
+        fn free_buffer(&self) {
+            // SAFETY: The pointer is from `Box::into_raw` in `write`, and
+            // the reference made from it has been given back.
+            drop(unsafe { std::boxed::Box::from_raw(self.buffer.get()) });
+        }
+    }
+
+    impl TokenFlashClient for Holder<'_, '_> {
+        fn write_token_done(
+            &self,
+            result: Result<(), ErrorCode>,
+            token: ProgrammableFlashToken,
+            _buffer: &'static mut [u8],
+            _length: usize,
+        ) {
+            assert!(result.is_ok());
+            assert!(self.bank.insert(token).is_ok());
+            self.done.set(true);
+        }
+    }
+
+    #[test]
+    fn token_travels_to_driver_and_back() {
+        let region = new_region!();
+        let base = region.addr();
+        let mut slots = [const { None }; 3];
+        let bank = FlashBank::new(&region, &mut slots, &Cap);
+
+        // A "process" owns [0, 4); [4, 8) is unused.
+        let (process, unused) = region.split_at(4).ok().unwrap();
+        assert!(bank.insert(unused.into_programmable(&Cap)).is_ok());
+
+        let (releases, acquires) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let flash = FakeFlash {
+            fence: TestFence {
+                range: (base + 5, 2),
+                releases: &releases,
+                acquires: &acquires,
+            },
+            client: Cell::new(None),
+            done: RefCell::new(None),
+        };
+        let holder = Holder {
+            bank: &bank,
+            flash: &flash,
+            done: Cell::new(false),
+            buffer: Cell::new(core::ptr::slice_from_raw_parts_mut(
+                core::ptr::null_mut(),
+                0,
+            )),
+        };
+        flash.set_token_client(&holder);
+
+        // The process's flash stays borrowed for the whole round trip.
+        process.with_bytes(|process_bytes| {
+            // Flash that a process owns is not in the pool: refused.
+            assert_eq!(holder.write(base + 2, &[9, 9]), Err(ErrorCode::NOMEM));
+
+            assert_eq!(holder.write(base + 5, &[0xAA, 0xBB]), Ok(()));
+            assert_eq!(releases.load(Ordering::Relaxed), 1);
+            assert_eq!(acquires.load(Ordering::Relaxed), 1);
+            // While the driver has the token, nobody can borrow its range
+            // (or take it again), but the rest of the pool is unaffected.
+            assert!(bank.with_bytes_at(base + 5, 1, |_| ()).is_none());
+            assert!(bank.take(base + 5, 2).is_none());
+            assert_eq!(bank.with_bytes_at(base + 4, 1, |b| b[0]), Some(4));
+            assert_eq!(ranges(&bank, base), [(4, 1), (7, 1)]);
+            assert!(!holder.done.get());
+
+            flash.complete();
+            assert!(holder.done.get());
+            holder.free_buffer();
+            // The token is back, merged, and a borrow sees the new contents.
+            assert_eq!(ranges(&bank, base), [(4, 4)]);
+            assert_eq!(
+                bank.with_bytes_at(base + 4, 4, |b| b == [4, 0xAA, 0xBB, 7]),
+                Some(true)
+            );
+            assert_eq!(process_bytes, [0, 1, 2, 3]);
+        });
+    }
+
+    #[test]
+    fn writing_token_word_write() {
+        let token = new_region!().into_programmable_internal();
+        let (releases, acquires) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let fence = TestFence {
+            range: (token.addr(), LEN),
+            releases: &releases,
+            acquires: &acquires,
+        };
+        let writing = token.start_write(fence);
+        // Exactly one of four consecutive offsets is word-aligned.
+        let written: std::vec::Vec<usize> = (0..4)
+            .filter(|offset| writing.write_volatile_word(*offset, 0x4433_2211).is_ok())
+            .collect();
+        assert_eq!(written.len(), 1);
+        // Not within the range.
+        assert!(writing.write_volatile_word(written[0] + 8, 0).is_err());
+        // SAFETY: The writes above are complete; see `TestFence`.
+        let token = unsafe { writing.finish_write(fence) };
+        token.with_bytes(|bytes| {
+            assert_eq!(bytes[written[0]..written[0] + 4], [0x11, 0x22, 0x33, 0x44]);
+        });
+    }
 }

@@ -679,10 +679,7 @@ unsafe fn start() -> (
             &base_peripherals.nvmc
         )
     );
-    kernel::hil::token_flash::TokenFlash::set_token_client(
-        &base_peripherals.nvmc,
-        mux_token_flash,
-    );
+    kernel::hil::token_flash::TokenFlash::set_token_client(&base_peripherals.nvmc, mux_token_flash);
     let token_flash_app = static_init!(
         capsules_core::virtualizers::virtual_token_flash::TokenFlashUser<'static, 2>,
         capsules_core::virtualizers::virtual_token_flash::TokenFlashUser::new(mux_token_flash, 0)

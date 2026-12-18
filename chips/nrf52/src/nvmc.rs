@@ -184,10 +184,10 @@ impl AsMut<[u8]> for NrfPage {
 /// FlashState is used to track the current state and command of the flash.
 #[derive(Clone, Copy, PartialEq)]
 pub enum FlashState {
-    Ready, // Flash is ready to complete a command.
-    Read,  // Performing a read operation.
-    Write, // Performing a write operation.
-    Erase, // Performing an erase operation.
+    Ready,      // Flash is ready to complete a command.
+    Read,       // Performing a read operation.
+    Write,      // Performing a write operation.
+    Erase,      // Performing an erase operation.
     TokenWrite, // SCRATCH [flash-hil]: a write through a flash token is done.
 }
 
