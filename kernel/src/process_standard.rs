@@ -511,17 +511,13 @@ pub struct ProcessStandard<'a, C: 'static + Chip, D: 'static + ProcessStandardDe
     /// TODO(strict-prov): [appflash-take] The app flash driver should take
     /// this token to write the region, rather than writing by address.
     ///
-    /// TODO(strict-prov): [tbf-offsets] This range includes the footers, which
-    /// `footers` and `credential` still borrow as `'static`.
+    /// This range includes the footers (and so the data of `credential`).
+    /// Nothing in the process reads them after loading.
     flash_app: ProgrammableFlashToken,
 
-    /// The footers of the process binary (may be zero-sized), which are metadata
-    /// about the process not covered by integrity. Used, among other things, to
-    /// store signatures.
-    footers: &'static [u8],
-
-    /// Collection of pointers to the TBF header in flash.
-    header: tock_tbf::types::TbfHeader<'static>,
+    /// The parsed TBF header. It stores offsets into `flash_header`, not
+    /// borrows; the variable-length fields are borrowed through the token.
+    header: tock_tbf::types::TbfHeader,
 
     /// Credential that was approved for this process, or `None` if the
     /// credential was permitted to run without an accepted credential.
@@ -769,7 +765,10 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
             FaultAction::Panic => {
                 // process faulted. Panic and print status
                 self.state.set(State::Faulted);
-                panic!("Process {} had a fault", self.get_process_name());
+                panic!(
+                    "Process {} had a fault",
+                    crate::process::ProcessName::new(self)
+                );
             }
             FaultAction::Restart => {
                 self.try_restart(None);
@@ -881,7 +880,8 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
     }
 
     fn get_command_permissions(&self, driver_num: usize, offset: usize) -> CommandPermissions {
-        self.header.get_command_permissions(driver_num, offset)
+        self.flash_header
+            .with_bytes(|tbf| self.header.get_command_permissions(tbf, driver_num, offset))
     }
 
     fn get_storage_permissions(&self) -> StoragePermissions {
@@ -893,7 +893,8 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
     }
 
     fn get_writeable_flash_region(&self, region_index: usize) -> (usize, usize) {
-        self.header.get_writeable_flash_region(region_index)
+        self.flash_header
+            .with_bytes(|tbf| self.header.get_writeable_flash_region(tbf, region_index))
     }
 
     fn update_stack_start_pointer(&self, stack_pointer: *const u8) {
@@ -1455,8 +1456,9 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
         self.in_app_flash_memory(ptr, size) || self.in_app_owned_memory(ptr, size)
     }
 
-    fn get_process_name(&self) -> &'static str {
-        self.header.get_package_name().unwrap_or("")
+    fn with_process_name(&self, f: &mut dyn FnMut(&str)) {
+        self.flash_header
+            .with_bytes(|tbf| f(self.header.get_package_name(tbf).unwrap_or("")))
     }
 
     fn get_completion_code(&self) -> Option<Option<u32>> {
@@ -1811,7 +1813,6 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
         app_id: ShortId,
         index: usize,
     ) -> Result<(Option<&'static dyn Process>, *mut [u8]), (ProcessLoadError, *mut [u8])> {
-        let process_name = pb.header.get_package_name();
         let process_ram_requested_size = pb.header.get_minimum_app_ram_size() as usize;
 
         // Split the process's flash into the TBF header and protected region,
@@ -1854,7 +1855,7 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                     "[!] flash={:#010X}-{:#010X} process={:?} - couldn't allocate MPU region for flash",
                     flash_start as usize,
                     flash_start as usize + flash_len - 1,
-                    process_name
+                    TbfName(&pb.header, &flash_header)
                 );
             }
             return Err((ProcessLoadError::MpuInvalidFlashLength, remaining_memory));
@@ -1999,7 +2000,7 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                         "[!] flash={:#010X}-{:#010X} process={:?} - couldn't allocate memory region of size >= {:#X}",
                         flash_start as usize,
                         flash_start as usize + flash_len - 1,
-                        process_name,
+                        TbfName(&pb.header, &flash_header),
                         min_total_memory_size
                     );
                 }
@@ -2277,7 +2278,6 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                 grant_pointers: MapCell::new(grant_pointers),
 
                 credential: pb.credential.get(),
-                footers: pb.footers,
                 flash_header: flash_header,
                 flash_app: flash_app,
 
@@ -2347,7 +2347,7 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                         "[!] flash={:#010X}-{:#010X} process={:?} - couldn't initialize process",
                         process.flash_start() as usize,
                         process.flash_end() - 1,
-                        process_name
+                        TbfName(&process.header, &process.flash_header)
                     );
                 }
                 // Note that since remaining_memory was split by split_at_mut into
@@ -2739,19 +2739,21 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// - `modify_count`: usze. How many modify IDs are valid.
     /// - `modify_ids`: [u32]. The modify IDs.
     pub fn get_tbf_storage_permissions(&self) -> Option<(bool, usize, [u32; 8], usize, [u32; 8])> {
-        let read_perms = self.header.get_storage_read_ids();
-        let modify_perms = self.header.get_storage_modify_ids();
+        self.flash_header.with_bytes(|tbf| {
+            let read_perms = self.header.get_storage_read_ids(tbf);
+            let modify_perms = self.header.get_storage_modify_ids(tbf);
 
-        match (read_perms, modify_perms) {
-            (Some((read_count, read_ids)), Some((modify_count, modify_ids))) => Some((
-                self.header.get_storage_write_id().is_some(),
-                read_count,
-                read_ids,
-                modify_count,
-                modify_ids,
-            )),
-            _ => None,
-        }
+            match (read_perms, modify_perms) {
+                (Some((read_count, read_ids)), Some((modify_count, modify_ids))) => Some((
+                    self.header.get_storage_write_id(tbf).is_some(),
+                    read_count,
+                    read_ids,
+                    modify_count,
+                    modify_ids,
+                )),
+                _ => None,
+            }
+        })
     }
 
     /// The start address of allocated RAM for this process.
@@ -2799,5 +2801,16 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// process memory brk.
     fn app_memory_break(&self) -> *const u8 {
         self.app_break.get()
+    }
+}
+
+/// Prints the package name in a TBF header, borrowing it through the token
+/// for the header's flash only while it is written out.
+struct TbfName<'a>(&'a tock_tbf::types::TbfHeader, &'a ReadOnlyFlashToken);
+
+impl core::fmt::Debug for TbfName<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        self.1
+            .with_bytes(|tbf| write!(f, "{:?}", self.0.get_package_name(tbf)))
     }
 }

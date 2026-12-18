@@ -16,6 +16,7 @@ use crate::debug;
 use crate::process::Process;
 use crate::process::ShortId;
 use crate::process_binary::ProcessBinary;
+use crate::process_flash::ReadOnlyFlashToken;
 use crate::utilities::cells::{NumericCellExt, OptionalCell};
 use tock_tbf::types::TbfFooterV2Credentials;
 use tock_tbf::types::TbfParseError;
@@ -90,11 +91,14 @@ pub struct CheckResultAcceptMetadata {
 pub trait AppCredentialsPolicyClient<'a> {
     /// The check for a particular credential is complete. Result of the check
     /// is in `result`.
+    ///
+    /// `integrity_region` must be the token that was passed to
+    /// `check_credentials`.
     fn check_done(
         &self,
         result: Result<CheckResult, ErrorCode>,
         credentials: TbfFooterV2Credentials,
-        integrity_region: &'a [u8],
+        integrity_region: ReadOnlyFlashToken,
     );
 }
 
@@ -131,12 +135,21 @@ pub trait AppCredentialsPolicy<'a> {
 
     /// Check a particular credential.
     ///
+    /// `credentials` says what kind of credential this is and where in the
+    /// TBF its data is; `credential_data` is that data (e.g. the signature),
+    /// lent only for the duration of this call, so a checker that needs it
+    /// later must copy it. `integrity_region` is the token for the flash the
+    /// credential covers. The checker owns it for the duration of the check
+    /// and borrows the bytes with `with_bytes`; it must give the same token
+    /// back, in the error return or in `check_done`.
+    ///
     /// If credential checking started successfully then this returns `Ok()`.
     fn check_credentials(
         &self,
         credentials: TbfFooterV2Credentials,
-        integrity_region: &'a [u8],
-    ) -> Result<(), (ErrorCode, TbfFooterV2Credentials, &'a [u8])>;
+        credential_data: &[u8],
+        integrity_region: ReadOnlyFlashToken,
+    ) -> Result<(), (ErrorCode, TbfFooterV2Credentials, ReadOnlyFlashToken)>;
 }
 
 /// Whether two processes have the same Application Identifier; two
@@ -283,23 +296,24 @@ impl ProcessCheckerMachine {
     /// Must be called from a callback context.
     fn next(&self) -> Result<(), ProcessCheckError> {
         let policy = self.policy.get().ok_or(ProcessCheckError::InternalError)?;
-        let pb = self
+        let mut pb = self
             .process_binary
             .take()
             .ok_or(ProcessCheckError::InternalError)?;
-        let pb_name = pb.header.get_package_name().unwrap_or("");
 
         // Loop over all footers in the footer region. We don't know how many
         // footers there are, so we use `loop {}`.
         loop {
             let footer_index = self.footer_index.get();
 
-            let check_result = ProcessCheckerMachine::check_footer(&pb, policy, footer_index);
+            let check_result = ProcessCheckerMachine::check_footer(&mut pb, policy, footer_index);
 
             if config::CONFIG.debug_process_credentials {
                 debug!(
                     "Checking: Check status for process {}, footer {}: {:?}",
-                    pb_name, footer_index, check_result
+                    pb.name(),
+                    footer_index,
+                    check_result
                 );
             }
             match check_result {
@@ -312,17 +326,15 @@ impl ProcessCheckerMachine {
                     // credentials or all credentials were Pass: apply
                     // the checker policy to see if the process
                     // should be allowed to run.
-                    self.policy.map(|policy| {
-                        let requires = policy.require_credentials();
+                    let requires = policy.require_credentials();
 
-                        let result = if requires {
-                            Err(ProcessCheckError::CredentialsNotAccepted)
-                        } else {
-                            Ok(None)
-                        };
+                    let result = if requires {
+                        Err(ProcessCheckError::CredentialsNotAccepted)
+                    } else {
+                        Ok(None)
+                    };
 
-                        self.client.map(|client| client.done(pb, result));
-                    });
+                    self.client.map(|client| client.done(pb, result));
                     break;
                 }
                 FooterCheckResult::FooterNotCheckable => {
@@ -339,114 +351,63 @@ impl ProcessCheckerMachine {
         Ok(())
     }
 
-    // Returns whether a footer is being checked or not, and if not, why.
-    // Iterates through the footer list until if finds `next_footer` or
-    // it reached the end of the footer region.
-    fn check_footer(
-        process_binary: &ProcessBinary,
-        policy: &'static dyn AppCredentialsPolicy<'static>,
+    /// Find footer number `next_footer` in `footers`, which start
+    /// `footers_offset` bytes from the start of the TBF.
+    fn find_footer(
+        footers: &[u8],
+        footers_offset: usize,
         next_footer: usize,
-    ) -> FooterCheckResult {
-        if config::CONFIG.debug_process_credentials {
-            debug!(
-                "Checking: Checking {:?} footer {}",
-                process_binary.header.get_package_name(),
-                next_footer
-            );
-        }
-
-        let integrity_slice = process_binary.get_integrity_region_slice();
-        let mut footer_slice = process_binary.footers;
-
-        if config::CONFIG.debug_process_credentials {
-            debug!(
-                "Checking: Integrity region is {:x}-{:x}; footers at {:x}-{:x}",
-                integrity_slice.as_ptr() as usize,
-                integrity_slice.as_ptr() as usize + integrity_slice.len(),
-                footer_slice.as_ptr() as usize,
-                footer_slice.as_ptr() as usize + footer_slice.len(),
-            );
-        }
-
+    ) -> Result<TbfFooterV2Credentials, FooterCheckResult> {
+        let mut footer_slice = footers;
         let mut current_footer = 0;
         while current_footer <= next_footer {
+            let offset = footers_offset + (footers.len() - footer_slice.len());
             if config::CONFIG.debug_process_credentials {
                 debug!(
-                    "Checking: Current footer slice {:x}-{:x}",
-                    footer_slice.as_ptr() as usize,
-                    footer_slice.as_ptr() as usize + footer_slice.len(),
+                    "Checking: Current footer offset {:x}, {} bytes left",
+                    offset,
+                    footer_slice.len(),
                 );
             }
 
-            let parse_result = tock_tbf::parse::parse_tbf_footer(footer_slice);
+            let parse_result = tock_tbf::parse::parse_tbf_footer(footer_slice, offset);
             match parse_result {
                 Err(TbfParseError::NotEnoughFlash) => {
                     if config::CONFIG.debug_process_credentials {
                         debug!("Checking: Not enough flash for a footer");
                     }
-                    return FooterCheckResult::PastLastFooter;
+                    return Err(FooterCheckResult::PastLastFooter);
                 }
                 Err(TbfParseError::BadTlvEntry(t)) => {
                     if config::CONFIG.debug_process_credentials {
                         debug!("Checking: Bad TLV entry, type: {:?}", t);
                     }
-                    return FooterCheckResult::BadFooter;
+                    return Err(FooterCheckResult::BadFooter);
                 }
                 Err(e) => {
                     if config::CONFIG.debug_process_credentials {
                         debug!("Checking: Error parsing footer: {:?}", e);
                     }
-                    return FooterCheckResult::BadFooter;
+                    return Err(FooterCheckResult::BadFooter);
                 }
                 Ok((footer, len)) => {
                     let slice_result = footer_slice.get(len as usize + 4..);
                     if config::CONFIG.debug_process_credentials {
                         debug!(
                             "ProcessCheck: @{:x} found a len {} footer: {:?}",
-                            footer_slice.as_ptr() as usize,
+                            offset,
                             len,
                             footer.format()
                         );
                     }
                     match slice_result {
                         None => {
-                            return FooterCheckResult::BadFooter;
+                            return Err(FooterCheckResult::BadFooter);
                         }
                         Some(slice) => {
                             footer_slice = slice;
                             if current_footer == next_footer {
-                                match policy.check_credentials(footer, integrity_slice) {
-                                    Ok(()) => {
-                                        if config::CONFIG.debug_process_credentials {
-                                            debug!("Checking: Found {}, checking", current_footer);
-                                        }
-                                        return FooterCheckResult::Checking;
-                                    }
-                                    Err((ErrorCode::NOSUPPORT, _, _)) => {
-                                        if config::CONFIG.debug_process_credentials {
-                                            debug!(
-                                                "Checking: Found {}, not supported",
-                                                current_footer
-                                            );
-                                        }
-                                        return FooterCheckResult::FooterNotCheckable;
-                                    }
-                                    Err((ErrorCode::ALREADY, _, _)) => {
-                                        if config::CONFIG.debug_process_credentials {
-                                            debug!("Checking: Found {}, already", current_footer);
-                                        }
-                                        return FooterCheckResult::FooterNotCheckable;
-                                    }
-                                    Err(e) => {
-                                        if config::CONFIG.debug_process_credentials {
-                                            debug!(
-                                                "Checking: Found {}, error {:?}",
-                                                current_footer, e
-                                            );
-                                        }
-                                        return FooterCheckResult::Error;
-                                    }
-                                }
+                                return Ok(footer);
                             }
                         }
                     }
@@ -454,7 +415,92 @@ impl ProcessCheckerMachine {
             }
             current_footer += 1;
         }
-        FooterCheckResult::PastLastFooter
+        Err(FooterCheckResult::PastLastFooter)
+    }
+
+    // Returns whether a footer is being checked or not, and if not, why.
+    // Iterates through the footer list until if finds `next_footer` or
+    // it reached the end of the footer region.
+    //
+    // If this returns `Checking`, the policy holds the token for the
+    // integrity region, and `process_binary.flash` is only the footers.
+    // Otherwise `process_binary` is whole (unless the result is `Error`).
+    fn check_footer(
+        process_binary: &mut ProcessBinary,
+        policy: &'static dyn AppCredentialsPolicy<'static>,
+        next_footer: usize,
+    ) -> FooterCheckResult {
+        if config::CONFIG.debug_process_credentials {
+            debug!(
+                "Checking: Checking {} footer {}",
+                process_binary.name(),
+                next_footer
+            );
+        }
+
+        let footers_offset = process_binary.footers_offset();
+
+        if config::CONFIG.debug_process_credentials {
+            let start = process_binary.flash.as_ptr() as usize;
+            debug!(
+                "Checking: Integrity region is {:x}-{:x}; footers at {:x}-{:x}",
+                start,
+                start + footers_offset,
+                start + footers_offset,
+                start + process_binary.flash.len(),
+            );
+        }
+
+        let footer = match process_binary.with_footers(|footers| {
+            ProcessCheckerMachine::find_footer(footers, footers_offset, next_footer)
+        }) {
+            Ok(footer) => footer,
+            Err(result) => return result,
+        };
+
+        // Move the integrity region to the policy. The binary keeps the
+        // footers, so the credential's data can be lent for this call.
+        let Some(integrity_region) = process_binary.take_integrity_region() else {
+            return FooterCheckResult::Error;
+        };
+        let check_result = process_binary.with_footers(|footers| {
+            // The footer's data location is relative to the start of the TBF.
+            let span = footer.data_span();
+            let data = span
+                .offset()
+                .checked_sub(footers_offset)
+                .and_then(|start| footers.get(start..start + span.len()));
+            match data {
+                Some(data) => policy.check_credentials(footer, data, integrity_region),
+                None => Err((ErrorCode::FAIL, footer, integrity_region)),
+            }
+        });
+        match check_result {
+            Ok(()) => {
+                if config::CONFIG.debug_process_credentials {
+                    debug!("Checking: Found {}, checking", next_footer);
+                }
+                FooterCheckResult::Checking
+            }
+            Err((e, _, integrity_region)) => {
+                if process_binary
+                    .return_integrity_region(integrity_region)
+                    .is_err()
+                {
+                    // The policy returned some other token.
+                    return FooterCheckResult::Error;
+                }
+                if config::CONFIG.debug_process_credentials {
+                    debug!("Checking: Found {}, error {:?}", next_footer, e);
+                }
+                match e {
+                    ErrorCode::NOSUPPORT | ErrorCode::ALREADY => {
+                        FooterCheckResult::FooterNotCheckable
+                    }
+                    _ => FooterCheckResult::Error,
+                }
+            }
+        }
     }
 }
 
@@ -463,41 +509,52 @@ impl AppCredentialsPolicyClient<'static> for ProcessCheckerMachine {
         &self,
         result: Result<CheckResult, ErrorCode>,
         credentials: TbfFooterV2Credentials,
-        _integrity_region: &'static [u8],
+        integrity_region: ReadOnlyFlashToken,
     ) {
         if config::CONFIG.debug_process_credentials {
             debug!("Checking: check_done gave result {:?}", result);
         }
+        let Some(mut pb) = self.process_binary.take() else {
+            // Nothing is being checked. The token is dropped: its flash is
+            // leaked, which is safe.
+            return;
+        };
+        if pb.return_integrity_region(integrity_region).is_err() {
+            // TODO(scratch): The policy returned a token other than the one it
+            // was given. Nothing in the types prevents that. The binary is
+            // missing its integrity region for good; report an error and let
+            // the client drop what is left (leaking the flash).
+            self.client
+                .map(|client| client.done(pb, Err(ProcessCheckError::InternalError)));
+            return;
+        }
         let cont = match result {
             Ok(CheckResult::Accept(opaque)) => {
                 self.client.map(|client| {
-                    if let Some(pb) = self.process_binary.take() {
-                        client.done(
-                            pb,
-                            Ok(Some(AcceptedCredential {
-                                credential: credentials,
-                                metadata: opaque,
-                            })),
-                        )
-                    }
+                    client.done(
+                        pb,
+                        Ok(Some(AcceptedCredential {
+                            credential: credentials,
+                            metadata: opaque,
+                        })),
+                    )
                 });
                 false
             }
             Ok(CheckResult::Pass) => {
                 // Checker ignored the credential, so we try the next one.
+                self.process_binary.set(pb);
                 self.footer_index.increment();
                 true
             }
             Ok(CheckResult::Reject) => {
                 self.client.map(|client| {
-                    if let Some(pb) = self.process_binary.take() {
-                        client.done(
-                            pb,
-                            Err(ProcessCheckError::CredentialsRejected(
-                                self.footer_index.get() as u32,
-                            )),
-                        )
-                    }
+                    client.done(
+                        pb,
+                        Err(ProcessCheckError::CredentialsRejected(
+                            self.footer_index.get() as u32,
+                        )),
+                    )
                 });
                 false
             }
@@ -505,6 +562,7 @@ impl AppCredentialsPolicyClient<'static> for ProcessCheckerMachine {
                 if config::CONFIG.debug_process_credentials {
                     debug!("Checking: error checking footer {:?}", e);
                 }
+                self.process_binary.set(pb);
                 self.footer_index.increment();
                 true
             }

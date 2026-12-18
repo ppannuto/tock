@@ -264,10 +264,48 @@ pub enum TbfFooterV2CredentialsType {
     EcdsaNistP256 = 6,
 }
 
+/// A range of bytes in a TBF, as an offset from the start of the TBF.
+///
+/// Parsed TBF structures store these instead of borrowing the TBF, so that
+/// they do not hold a borrow of flash. Whoever needs the bytes passes the TBF
+/// (from its start) back in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TbfSpan {
+    offset: u32,
+    len: u16,
+}
+
+impl TbfSpan {
+    pub(crate) fn new(offset: usize, len: usize) -> Result<Self, TbfParseError> {
+        Ok(TbfSpan {
+            offset: offset.try_into().or(Err(TbfParseError::InternalError))?,
+            len: len.try_into().or(Err(TbfParseError::InternalError))?,
+        })
+    }
+
+    /// The offset of the first byte from the start of the TBF.
+    pub fn offset(&self) -> usize {
+        self.offset as usize
+    }
+
+    /// The number of bytes.
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Borrow the bytes out of `tbf`, which must start at the start of the
+    /// TBF this span was parsed from. Returns `None` if `tbf` is too short.
+    pub fn get<'b>(&self, tbf: &'b [u8]) -> Option<&'b [u8]> {
+        tbf.get(self.offset()..self.offset().checked_add(self.len())?)
+    }
+}
+
+/// A credentials footer. Holds the location of the credential's data, not
+/// the data itself.
 #[derive(Clone, Copy, Debug)]
 pub struct TbfFooterV2Credentials {
     format: TbfFooterV2CredentialsType,
-    data: &'static [u8],
+    data: TbfSpan,
 }
 
 impl TbfFooterV2Credentials {
@@ -275,8 +313,15 @@ impl TbfFooterV2Credentials {
         self.format
     }
 
-    pub fn data(&self) -> &'static [u8] {
+    /// Where the credential's data is, from the start of the TBF.
+    pub fn data_span(&self) -> TbfSpan {
         self.data
+    }
+
+    /// Borrow the credential's data out of `tbf`, which must start at the
+    /// start of the TBF.
+    pub fn data<'b>(&self, tbf: &'b [u8]) -> Option<&'b [u8]> {
+        self.data.get(tbf)
     }
 }
 
@@ -591,10 +636,10 @@ impl core::convert::TryFrom<&[u8]> for TbfHeaderV2ShortId {
     }
 }
 
-impl core::convert::TryFrom<&'static [u8]> for TbfFooterV2Credentials {
-    type Error = TbfParseError;
-
-    fn try_from(b: &'static [u8]) -> Result<TbfFooterV2Credentials, Self::Error> {
+impl TbfFooterV2Credentials {
+    /// Parse a credentials footer from `b`, the contents of its TLV, which
+    /// start `offset` bytes from the start of the TBF.
+    pub(crate) fn parse(b: &[u8], offset: usize) -> Result<TbfFooterV2Credentials, TbfParseError> {
         let format = u32::from_le_bytes(
             b.get(0..4)
                 .ok_or(TbfParseError::InternalError)?
@@ -623,12 +668,12 @@ impl core::convert::TryFrom<&'static [u8]> for TbfFooterV2Credentials {
             TbfFooterV2CredentialsType::SHA512 => 64,
             TbfFooterV2CredentialsType::EcdsaNistP256 => 64,
         };
-        let data = &b
-            .get(4..(length + 4))
+        // Check the data is present.
+        b.get(4..(length + 4))
             .ok_or(TbfParseError::NotEnoughFlash)?;
         Ok(TbfFooterV2Credentials {
             format: ftype,
-            data,
+            data: TbfSpan::new(offset + 4, length)?,
         })
     }
 }
@@ -653,15 +698,16 @@ pub enum CommandPermissions {
 /// four since we need to statically know the length of the array to store in
 /// this type.
 #[derive(Clone, Copy, Debug)]
-pub struct TbfHeaderV2<'a> {
+pub struct TbfHeaderV2 {
     pub(crate) base: TbfHeaderV2Base,
     pub(crate) main: Option<TbfHeaderV2Main>,
     pub(crate) program: Option<TbfHeaderV2Program>,
-    pub(crate) package_name: Option<&'a str>,
-    pub(crate) writeable_regions: Option<&'a [u8]>,
-    pub(crate) fixed_addresses: Option<&'a [u8]>,
-    pub(crate) permissions: Option<&'a [u8]>,
-    pub(crate) storage_permissions: Option<&'a [u8]>,
+    /// Checked to be UTF-8 when parsed; checked again on each access.
+    pub(crate) package_name: Option<TbfSpan>,
+    pub(crate) writeable_regions: Option<TbfSpan>,
+    pub(crate) fixed_addresses: Option<TbfHeaderV2FixedAddresses>,
+    pub(crate) permissions: Option<TbfSpan>,
+    pub(crate) storage_permissions: Option<TbfSpan>,
     pub(crate) kernel_version: Option<TbfHeaderV2KernelVersion>,
     pub(crate) short_id: Option<TbfHeaderV2ShortId>,
 }
@@ -673,12 +719,16 @@ pub struct TbfHeaderV2<'a> {
 /// The kernel can also use this header to keep persistent state about
 /// the application.
 #[derive(Debug)]
-pub enum TbfHeader<'a> {
-    TbfHeaderV2(TbfHeaderV2<'a>),
+///
+/// The header does not borrow the TBF it was parsed from. Accessors for
+/// variable-length fields take the TBF's bytes (`tbf`, starting at the start
+/// of the TBF, and at least as long as the header) and borrow from those.
+pub enum TbfHeader {
+    TbfHeaderV2(TbfHeaderV2),
     Padding(TbfHeaderV2Base),
 }
 
-impl<'a> TbfHeader<'a> {
+impl TbfHeader {
     /// Return the length of the header.
     pub fn length(&self) -> u16 {
         match *self {
@@ -775,9 +825,11 @@ impl<'a> TbfHeader<'a> {
     }
 
     /// Get the name of the app.
-    pub fn get_package_name(&self) -> Option<&'a str> {
+    pub fn get_package_name<'b>(&self, tbf: &'b [u8]) -> Option<&'b str> {
         match *self {
-            TbfHeader::TbfHeaderV2(hd) => hd.package_name,
+            // The name was valid UTF-8 when the header was parsed, but
+            // without `unsafe` there is no way to rely on that here.
+            TbfHeader::TbfHeaderV2(hd) => core::str::from_utf8(hd.package_name?.get(tbf)?).ok(),
             _ => None,
         }
     }
@@ -785,18 +837,18 @@ impl<'a> TbfHeader<'a> {
     /// Get the number of flash regions this app has specified in its header.
     pub fn number_writeable_flash_regions(&self) -> usize {
         match *self {
-            TbfHeader::TbfHeaderV2(hd) => hd.writeable_regions.map_or(0, |wr_slice| {
+            TbfHeader::TbfHeaderV2(hd) => hd.writeable_regions.map_or(0, |wr_span| {
                 let wfr_len = size_of::<TbfHeaderV2WriteableFlashRegion>();
-                wr_slice.len() / wfr_len
+                wr_span.len() / wfr_len
             }),
             _ => 0,
         }
     }
 
     /// Get the offset and size of a given flash region.
-    pub fn get_writeable_flash_region(&self, index: usize) -> (usize, usize) {
+    pub fn get_writeable_flash_region(&self, tbf: &[u8], index: usize) -> (usize, usize) {
         match *self {
-            TbfHeader::TbfHeaderV2(hd) => hd.writeable_regions.map_or((0, 0), |wr_slice| {
+            TbfHeader::TbfHeaderV2(hd) => hd.writeable_regions.and_then(|s| s.get(tbf)).map_or((0, 0), |wr_slice| {
                 fn get_region(
                     wr_slice: &[u8],
                     index: usize,
@@ -830,7 +882,7 @@ impl<'a> TbfHeader<'a> {
             TbfHeader::TbfHeaderV2(hd) => hd,
             _ => return None,
         };
-        let fixed_addresses: TbfHeaderV2FixedAddresses = hd.fixed_addresses?.try_into().ok()?;
+        let fixed_addresses = hd.fixed_addresses?;
         match fixed_addresses.start_process_ram {
             0xFFFFFFFF => None,
             start => Some(start),
@@ -844,7 +896,7 @@ impl<'a> TbfHeader<'a> {
             TbfHeader::TbfHeaderV2(hd) => hd,
             _ => return None,
         };
-        let fixed_addresses: TbfHeaderV2FixedAddresses = hd.fixed_addresses?.try_into().ok()?;
+        let fixed_addresses = hd.fixed_addresses?;
         match fixed_addresses.start_process_flash {
             0xFFFFFFFF => None,
             start => Some(start),
@@ -863,9 +915,14 @@ impl<'a> TbfHeader<'a> {
     /// header but not for this driver the function will return
     /// `CommandPermissions::NoPermsThisDriver`. If the process does not have
     /// any permissions specified, return `CommandPermissions::NoPermsAtAll`.
-    pub fn get_command_permissions(&self, driver_num: usize, offset: usize) -> CommandPermissions {
+    pub fn get_command_permissions(
+        &self,
+        tbf: &[u8],
+        driver_num: usize,
+        offset: usize,
+    ) -> CommandPermissions {
         match self {
-            TbfHeader::TbfHeaderV2(hd) => match hd.permissions {
+            TbfHeader::TbfHeaderV2(hd) => match hd.permissions.and_then(|s| s.get(tbf)) {
                 Some(permissions_tlv_slice) => {
                     // Helper function to wrap the return in a Result.
                     fn get_command_permissions_result(
@@ -926,9 +983,9 @@ impl<'a> TbfHeader<'a> {
     ///
     /// Returns `None` if a `write_id` is not included. This indicates the TBF
     /// does not have the ability to store new items.
-    pub fn get_storage_write_id(&self) -> Option<core::num::NonZeroU32> {
+    pub fn get_storage_write_id(&self, tbf: &[u8]) -> Option<core::num::NonZeroU32> {
         match self {
-            TbfHeader::TbfHeaderV2(hd) => match hd.storage_permissions {
+            TbfHeader::TbfHeaderV2(hd) => match hd.storage_permissions.and_then(|s| s.get(tbf)) {
                 Some(storage_permissions_tlv_slice) => {
                     // write_id
                     core::num::NonZeroU32::new(u32::from_le_bytes(
@@ -943,9 +1000,9 @@ impl<'a> TbfHeader<'a> {
 
     /// Get the number of valid `read_ids` and the `read_ids`.
     /// Returns `None` if a `read_ids` is not included.
-    pub fn get_storage_read_ids(&self) -> Option<(usize, [u32; NUM_STORAGE_PERMISSIONS])> {
+    pub fn get_storage_read_ids(&self, tbf: &[u8]) -> Option<(usize, [u32; NUM_STORAGE_PERMISSIONS])> {
         match self {
-            TbfHeader::TbfHeaderV2(hd) => match hd.storage_permissions {
+            TbfHeader::TbfHeaderV2(hd) => match hd.storage_permissions.and_then(|s| s.get(tbf)) {
                 Some(storage_permissions_tlv_slice) => {
                     let storage_permissions: TbfHeaderV2StoragePermissions<
                         NUM_STORAGE_PERMISSIONS,
@@ -964,9 +1021,9 @@ impl<'a> TbfHeader<'a> {
 
     /// Get the number of valid `access_ids` and the `access_ids`.
     /// Returns `None` if a `access_ids` is not included.
-    pub fn get_storage_modify_ids(&self) -> Option<(usize, [u32; NUM_STORAGE_PERMISSIONS])> {
+    pub fn get_storage_modify_ids(&self, tbf: &[u8]) -> Option<(usize, [u32; NUM_STORAGE_PERMISSIONS])> {
         match self {
-            TbfHeader::TbfHeaderV2(hd) => match hd.storage_permissions {
+            TbfHeader::TbfHeaderV2(hd) => match hd.storage_permissions.and_then(|s| s.get(tbf)) {
                 Some(storage_permissions_tlv_slice) => {
                     let storage_permissions: TbfHeaderV2StoragePermissions<
                         NUM_STORAGE_PERMISSIONS,

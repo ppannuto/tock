@@ -152,18 +152,22 @@ impl<C: ProcessManagementCapability + ProcessStartCapability> SyscallDriver for 
                                 self.kernel
                                     .process_each_capability(&self.capability, |process| {
                                         if process.processid().id() == data1 {
-                                            let n = process.get_process_name().as_bytes();
+                                            let name_len = process.map_process_name(|name| {
+                                                let n = name.as_bytes();
 
-                                            let name_len = n.len();
-                                            let buffer_len = s.len();
-                                            let copy_len = core::cmp::min(name_len, buffer_len);
+                                                let name_len = n.len();
+                                                let buffer_len = s.len();
+                                                let copy_len =
+                                                    core::cmp::min(name_len, buffer_len);
 
-                                            // Copy as much as we can into the
-                                            // allowed buffer.
-                                            s.get(0..copy_len).map(|dest| {
-                                                n.get(0..copy_len).map(|src| {
-                                                    let _ = dest.copy_from_slice_or_err(src);
+                                                // Copy as much as we can into the
+                                                // allowed buffer.
+                                                s.get(0..copy_len).map(|dest| {
+                                                    n.get(0..copy_len).map(|src| {
+                                                        let _ = dest.copy_from_slice_or_err(src);
+                                                    });
                                                 });
+                                                name_len
                                             });
 
                                             // Return that we did find a

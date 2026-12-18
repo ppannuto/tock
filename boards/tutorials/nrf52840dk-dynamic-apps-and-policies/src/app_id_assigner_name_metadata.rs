@@ -39,8 +39,8 @@ impl kernel::process_checker::Compress for AppIdAssignerNameMetadata {
                 .map_or(0xF, |metadata| metadata.metadata) as u32
         });
 
-        let name = process.header.get_package_name().unwrap_or("");
-        let sum = kernel::utilities::helpers::crc32_posix(name.as_bytes());
+        let sum = process
+            .with_package_name(|name| kernel::utilities::helpers::crc32_posix(name.as_bytes()));
 
         // Combine the metadata and CRC into the short id.
         let sid = ((metadata & 0xF) << 28) | (sum & 0xFFFFFFF);

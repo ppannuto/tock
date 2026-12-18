@@ -12,12 +12,16 @@ use kernel::hil::digest;
 macro_rules! app_checker_sha256_component_static {
     () => {{
         let buffer = kernel::static_buf!([u8; 32]);
+        let chunk_buffer = kernel::static_buf!([u8; $crate::appid::checker_sha::CHUNK_LEN]);
         let checker =
             kernel::static_buf!(capsules_system::process_checker::basic::AppCheckerSha256);
 
-        (checker, buffer)
+        (checker, buffer, chunk_buffer)
     }};
 }
+
+/// Size of the RAM buffer the binary is copied through to reach the hasher.
+pub const CHUNK_LEN: usize = 256;
 
 pub type AppCheckerSha256ComponentType = capsules_system::process_checker::basic::AppCheckerSha256;
 
@@ -41,15 +45,21 @@ impl<
     type StaticInput = (
         &'static mut MaybeUninit<capsules_system::process_checker::basic::AppCheckerSha256>,
         &'static mut MaybeUninit<[u8; 32]>,
+        &'static mut MaybeUninit<[u8; CHUNK_LEN]>,
     );
 
     type Output = &'static capsules_system::process_checker::basic::AppCheckerSha256;
 
     fn finalize(self, s: Self::StaticInput) -> Self::Output {
         let buffer = s.1.write([0; 32]);
+        let chunk_buffer = s.2.write([0; CHUNK_LEN]);
 
         let checker = s.0.write(
-            capsules_system::process_checker::basic::AppCheckerSha256::new(self.sha, buffer),
+            capsules_system::process_checker::basic::AppCheckerSha256::new(
+                self.sha,
+                buffer,
+                chunk_buffer,
+            ),
         );
 
         digest::Digest::set_client(self.sha, checker);

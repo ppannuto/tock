@@ -10,7 +10,9 @@ use kernel::hil;
 use kernel::process_checker::CheckResult;
 use kernel::process_checker::{AppCredentialsPolicy, AppCredentialsPolicyClient};
 use kernel::utilities::cells::MapCell;
+use kernel::process_flash::ReadOnlyFlashToken;
 use kernel::utilities::cells::OptionalCell;
+use kernel::utilities::cells::TakeCell;
 use kernel::utilities::leasable_buffer::{SubSlice, SubSliceMut};
 use tock_tbf::types::TbfFooterV2Credentials;
 use tock_tbf::types::TbfFooterV2CredentialsType;
@@ -38,7 +40,12 @@ pub struct AppCheckerSignature<
     client: OptionalCell<&'static dyn AppCredentialsPolicyClient<'static>>,
     credential_type: TbfFooterV2CredentialsType,
     credentials: OptionalCell<TbfFooterV2Credentials>,
-    binary: OptionalCell<&'static [u8]>,
+    /// The token for the binary being checked, held for the whole check.
+    binary: OptionalCell<ReadOnlyFlashToken>,
+    /// How much of the binary has been added to the hasher.
+    binary_offset: Cell<usize>,
+    /// RAM buffer the binary is copied through to reach the hasher.
+    chunk: TakeCell<'static, [u8]>,
     active_key_index: Cell<(usize, usize, usize)>,
 }
 
@@ -56,6 +63,7 @@ impl<
         verifier: &'a S,
         hash_buffer: &'static mut [u8; HASH_LEN],
         signature_buffer: &'static mut [u8; SIGNATURE_LEN],
+        chunk_buffer: &'static mut [u8],
         credential_type: TbfFooterV2CredentialsType,
     ) -> AppCheckerSignature<'a, S, H, HASH_LEN, SIGNATURE_LEN> {
         Self {
@@ -67,8 +75,50 @@ impl<
             credential_type,
             credentials: OptionalCell::empty(),
             binary: OptionalCell::empty(),
+            binary_offset: Cell::new(0),
+            chunk: TakeCell::new(chunk_buffer),
             active_key_index: Cell::new((0, 0, 0)),
         }
+    }
+
+    /// Add the next part of the binary to the hasher, or start the final
+    /// step once all of it has been added.
+    ///
+    /// TODO(scratch): The digest HIL only takes `'static` buffers, and the
+    /// binary's flash is only lent for the duration of a closure. So the
+    /// binary is copied through a RAM buffer, one chunk per digest call.
+    fn feed(&self) -> Result<(), ErrorCode> {
+        let Some(binary) = self.binary.take() else {
+            return Err(ErrorCode::FAIL);
+        };
+        let offset = self.binary_offset.get();
+        let remaining = binary.len().saturating_sub(offset);
+        let result = if remaining == 0 {
+            // We added the binary data to the hasher, now we can compute the
+            // hash.
+            self.hash.take().map_or(Err(ErrorCode::FAIL), |h| {
+                self.hasher.run(h).map_err(|(e, h)| {
+                    self.hash.replace(h);
+                    e
+                })
+            })
+        } else {
+            self.chunk.take().map_or(Err(ErrorCode::NOMEM), |chunk| {
+                let len = core::cmp::min(remaining, chunk.len());
+                binary.with_bytes(|bytes| {
+                    chunk[..len].copy_from_slice(&bytes[offset..offset + len]);
+                });
+                self.binary_offset.set(offset + len);
+                let mut data = SubSliceMut::new(chunk);
+                data.slice(..len);
+                self.hasher.add_mut_data(data).map_err(|(e, data)| {
+                    self.chunk.replace(data.take());
+                    e
+                })
+            })
+        };
+        self.binary.set(binary);
+        result
     }
 
     fn do_verify(&self) {
@@ -112,31 +162,18 @@ impl<
     const SIGNATURE_LEN: usize,
 > hil::digest::ClientData<HASH_LEN> for AppCheckerSignature<'a, S, H, HASH_LEN, SIGNATURE_LEN>
 {
-    fn add_mut_data_done(&self, _result: Result<(), ErrorCode>, _data: SubSliceMut<'static, u8>) {}
+    fn add_data_done(&self, _result: Result<(), ErrorCode>, _data: SubSlice<'static, u8>) {}
 
-    fn add_data_done(&self, result: Result<(), ErrorCode>, data: SubSlice<'static, u8>) {
-        self.binary.set(data.take());
+    fn add_mut_data_done(&self, result: Result<(), ErrorCode>, data: SubSliceMut<'static, u8>) {
+        self.chunk.replace(data.take());
 
-        // We added the binary data to the hasher, now we can compute the hash.
-        match result {
-            Err(e) => {
-                self.client.map(|c| {
-                    let binary = self.binary.take().unwrap();
-                    let cred = self.credentials.take().unwrap();
-                    c.check_done(Err(e), cred, binary)
-                });
-            }
-            Ok(()) => {
-                self.hash.take().map(|h| {
-                    if let Err((e, _)) = self.hasher.run(h) {
-                        self.client.map(|c| {
-                            let binary = self.binary.take().unwrap();
-                            let cred = self.credentials.take().unwrap();
-                            c.check_done(Err(e), cred, binary)
-                        });
-                    }
-                });
-            }
+        // Add the next chunk, or compute the hash.
+        if let Err(e) = result.and_then(|()| self.feed()) {
+            self.client.map(|c| {
+                let binary = self.binary.take().unwrap();
+                let cred = self.credentials.take().unwrap();
+                c.check_done(Err(e), cred, binary)
+            });
         }
     }
 }
@@ -325,22 +362,35 @@ impl<
     fn check_credentials(
         &self,
         credentials: TbfFooterV2Credentials,
-        binary: &'static [u8],
-    ) -> Result<(), (ErrorCode, TbfFooterV2Credentials, &'static [u8])> {
-        self.credentials.set(credentials);
+        credential_data: &[u8],
+        binary: ReadOnlyFlashToken,
+    ) -> Result<(), (ErrorCode, TbfFooterV2Credentials, ReadOnlyFlashToken)> {
+        if self.binary.is_some() {
+            return Err((ErrorCode::BUSY, credentials, binary));
+        }
 
         if credentials.format() == self.credential_type {
-            // Save the signature we are trying to compare with.
+            // Save the signature we are trying to compare with. It is only
+            // lent for this call.
+            let Some(signature) = credential_data.get(..SIGNATURE_LEN) else {
+                return Err((ErrorCode::SIZE, credentials, binary));
+            };
             self.signature.map(|b| {
-                b.as_mut_slice()[..SIGNATURE_LEN]
-                    .copy_from_slice(&credentials.data()[..SIGNATURE_LEN]);
+                b.as_mut_slice()[..SIGNATURE_LEN].copy_from_slice(signature);
             });
+            self.credentials.set(credentials);
 
             // Add the process binary to compute the hash.
             self.hasher.clear_data();
-            match self.hasher.add_data(SubSlice::new(binary)) {
+            self.binary.set(binary);
+            self.binary_offset.set(0);
+            match self.feed() {
                 Ok(()) => Ok(()),
-                Err((e, b)) => Err((e, credentials, b.take())),
+                Err(e) => match self.binary.take() {
+                    Some(binary) => Err((e, credentials, binary)),
+                    // `feed` always puts the token back.
+                    None => Ok(()),
+                },
             }
         } else {
             Err((ErrorCode::NOSUPPORT, credentials, binary))

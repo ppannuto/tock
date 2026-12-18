@@ -161,6 +161,44 @@ impl<M> FlashToken<M> {
     }
 }
 
+impl<M> FlashToken<M> {
+    /// Split `[0, mid)` off the front of the token's range, in place: the
+    /// token keeps `[mid, len)` and the front is returned, to be moved
+    /// elsewhere and later given back with `merge_front`.
+    ///
+    /// Returns `None`, and leaves the token unchanged, if `mid` is greater
+    /// than its length.
+    pub fn split_off_front(&mut self, mid: usize) -> Option<Self> {
+        if mid > self.len {
+            return None;
+        }
+        // The two tokens partition this token's previous range.
+        let front = FlashToken {
+            root: self.root,
+            start: self.start,
+            len: mid,
+            _mode: PhantomData,
+        };
+        self.start += mid;
+        self.len -= mid;
+        Some(front)
+    }
+
+    /// Merge `front`, which must end where this token starts, back into this
+    /// token. Returns `front` unchanged if it is not from the same claimed
+    /// region, or is not adjacent.
+    pub fn merge_front(&mut self, front: Self) -> Result<(), Self> {
+        if self.root != front.root || front.start + front.len != self.start {
+            return Err(front);
+        }
+        // The new range is the union of the two tokens' ranges, and `front`
+        // is consumed.
+        self.start = front.start;
+        self.len += front.len;
+        Ok(())
+    }
+}
+
 impl<M: Borrowable> FlashToken<M> {
     /// Lend the token's range to `f`, as a shared slice.
     pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
@@ -211,22 +249,6 @@ impl FlashToken<ReadOnly> {
             len: self.len,
             _mode: PhantomData,
         }
-    }
-
-    /// Borrow the token's range for the rest of the program.
-    ///
-    /// TODO(strict-prov): [tbf-offsets] [cred-check-token] The TBF header, the
-    /// footers, and the credential checker still hold `'static` borrows of
-    /// flash. Remove this once they borrow through tokens.
-    ///
-    /// # Safety
-    ///
-    /// Nothing may write any part of the range that is still borrowed through
-    /// the returned slice, or through a slice of it.
-    pub(crate) unsafe fn as_static_slice(&self) -> &'static [u8] {
-        // SAFETY: The pointer is valid as in `with_bytes`, and the caller
-        // ensures that nothing writes the memory while it is borrowed.
-        unsafe { core::slice::from_raw_parts(self.as_ptr(), self.len) }
     }
 
     /// Create a second token for the same range.
@@ -501,13 +523,34 @@ mod miri_tests {
     }
 
     #[test]
-    fn static_slice_permits_writes_outside_kept_borrow() {
-        let token = new_region!();
-        // SAFETY: Only the first three bytes stay borrowed, and the write
-        // below is outside them.
-        let header = unsafe { &token.as_static_slice()[..3] };
+    fn split_off_front_and_merge_front_round_trip() {
+        let mut token = new_region!();
+        // Past the end: nothing happens.
+        assert!(token.split_off_front(9).is_none());
+        assert_eq!(token.len(), 8);
 
-        write(token.into_programmable(), 4, 0xAA);
-        assert_eq!(header, [0, 1, 2]);
+        let front = token.split_off_front(3).unwrap();
+        front.with_bytes(|f| token.with_bytes(|t| {
+            assert_eq!(f, [0, 1, 2]);
+            assert_eq!(t, [3, 4, 5, 6, 7]);
+        }));
+
+        // The front can travel (here: be borrowed elsewhere, then come back).
+        let front = (|t: ReadOnlyFlashToken| t)(front);
+
+        // Something that is not the front is handed back.
+        let other = new_region!();
+        let other = token.merge_front(other).err().unwrap();
+        assert_eq!(other.len(), 8);
+        let (front_a, front_b) = front.split_at(1).ok().unwrap();
+        let front_a = token.merge_front(front_a).err().unwrap();
+
+        let front = front_a.merge(front_b).ok().unwrap();
+        assert!(token.merge_front(front).is_ok());
+        token.with_bytes(|bytes| assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 6, 7]));
+
+        // The merged token still has provenance to be written as a whole.
+        let token = write(token.into_programmable(), 1, 0xAA);
+        token.with_bytes(|bytes| assert_eq!(bytes[..3], [0, 0xAA, 2]));
     }
 }

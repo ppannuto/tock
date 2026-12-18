@@ -119,13 +119,12 @@ pub struct ProcessBinary {
     /// that the process occupies.
     pub flash: ReadOnlyFlashToken,
 
-    /// The footers of the process binary (may be zero-sized), which are metadata
-    /// about the process not covered by integrity. Used, among other things, to
-    /// store signatures.
-    pub footers: &'static [u8],
+    /// The parsed TBF header. Stores offsets into `flash`, not borrows.
+    pub header: tock_tbf::types::TbfHeader,
 
-    /// Collection of pointers to the TBF header in flash.
-    pub header: tock_tbf::types::TbfHeader<'static>,
+    /// Whether a credential checker currently holds the token for the
+    /// integrity region (in which case `flash` is only the footers).
+    integrity_region_taken: bool,
 
     /// Optional credential that was used to approve this application. This is
     /// set if the process is checked by a credential checker and a specific
@@ -140,15 +139,26 @@ impl ProcessBinary {
         tbf_version: u16,
         require_kernel_version: bool,
     ) -> Result<Self, ProcessBinaryError> {
-        // SAFETY: Only the TBF header and the footers stay borrowed after this
-        // function returns. This is not fully upheld for them: uninstalling an
-        // app writes a padding header over its TBF header, and the app flash
-        // driver can write its footers, both by address. The same was true
-        // when `flash` was a `&'static [u8]`.
-        // TODO(strict-prov): [tbf-offsets] Store offsets, and borrow the header
-        // and footers through the token.
-        let app_flash = unsafe { app_flash_region.as_static_slice() };
+        // The parsed header stores offsets, not borrows, so the flash is only
+        // borrowed while it is parsed and checked.
+        let tbf_header = app_flash_region.with_bytes(|app_flash| {
+            Self::parse_and_check(app_flash, header_length, tbf_version, require_kernel_version)
+        })?;
 
+        Ok(Self {
+            header: tbf_header,
+            flash: app_flash_region,
+            credential: OptionalCell::empty(),
+            integrity_region_taken: false,
+        })
+    }
+
+    fn parse_and_check(
+        app_flash: &[u8],
+        header_length: usize,
+        tbf_version: u16,
+        require_kernel_version: bool,
+    ) -> Result<tock_tbf::types::TbfHeader, ProcessBinaryError> {
         // Get a slice for just the app header.
         let header_flash = app_flash
             .get(0..header_length)
@@ -179,7 +189,7 @@ impl ProcessBinary {
                     "Process not enabled flash={:#010X}-{:#010X} process={:?}",
                     app_flash.as_ptr() as usize,
                     app_flash.as_ptr() as usize + app_flash.len() - 1,
-                    tbf_header.get_package_name().unwrap_or("(no name)")
+                    tbf_header.get_package_name(app_flash).unwrap_or("(no name)")
                 );
             }
             return Err(ProcessBinaryError::NotEnabledProcess);
@@ -200,7 +210,7 @@ impl ProcessBinary {
                 if config::CONFIG.debug_load_processes {
                     debug!(
                         "WARN process {} requires kernel>={}.{} and <{}.0, (running kernel {}.{})",
-                        tbf_header.get_package_name().unwrap_or(""),
+                        tbf_header.get_package_name(app_flash).unwrap_or(""),
                         major,
                         minor,
                         (major + 1),
@@ -219,7 +229,7 @@ impl ProcessBinary {
             if config::CONFIG.debug_load_processes {
                 debug!(
                     "WARN process {} has no kernel version header",
-                    tbf_header.get_package_name().unwrap_or("")
+                    tbf_header.get_package_name(app_flash).unwrap_or("")
                 );
                 debug!("Please upgrade to elf2tab >= 0.8.0");
             }
@@ -230,8 +240,8 @@ impl ProcessBinary {
         let total_size = app_flash.len();
 
         // End of the portion of the application binary covered by integrity.
-        // Now handle footers.
-        let footer_region = app_flash
+        // The footers follow it; check that they are within the binary.
+        app_flash
             .get(binary_end..total_size)
             .ok_or(ProcessBinaryError::NotEnoughFlash)?;
 
@@ -251,26 +261,80 @@ impl ProcessBinary {
             }
         }
 
-        Ok(Self {
-            header: tbf_header,
-            footers: footer_region,
-            flash: app_flash_region,
-            credential: OptionalCell::empty(),
-        })
+        Ok(tbf_header)
     }
 
     pub fn get_credential(&self) -> Option<AcceptedCredential> {
         self.credential.get()
     }
 
-    pub(crate) fn get_integrity_region_slice(&self) -> &'static [u8] {
-        // SAFETY: The credential checker borrows this slice until its check
-        // completes, which may be asynchronous. Nothing yet enforces that
-        // dynamic binary storage, which writes by address, does not write this
-        // process binary in the meantime.
-        // TODO(strict-prov): [cred-check-token] Move a token for this range
-        // through the credential checker instead.
-        let flash = unsafe { self.flash.as_static_slice() };
-        &flash[0..self.header.get_binary_end() as usize]
+    /// The package name from the TBF header, for printing.
+    pub fn name(&self) -> ProcessBinaryName<'_> {
+        ProcessBinaryName(self)
+    }
+
+    /// Lend the package name from the TBF header (or "") to `f`.
+    pub fn with_package_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        // While the integrity region is with a credential checker, `flash`
+        // does not include the header, and the name is not available.
+        if self.integrity_region_taken {
+            return f("");
+        }
+        self.flash
+            .with_bytes(|tbf| f(self.header.get_package_name(tbf).unwrap_or("")))
+    }
+
+    /// The offset of the footers from the start of the TBF, which is also the
+    /// length of the integrity region.
+    pub fn footers_offset(&self) -> usize {
+        self.header.get_binary_end() as usize
+    }
+
+    /// Lend the footers of the process binary (may be zero-sized) to `f`.
+    /// These are metadata about the process not covered by integrity. Used,
+    /// among other things, to store signatures.
+    pub fn with_footers<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let start = if self.integrity_region_taken {
+            0
+        } else {
+            self.footers_offset()
+        };
+        self.flash.with_bytes(|tbf| f(tbf.get(start..).unwrap_or(&[])))
+    }
+
+    /// Move the token for the integrity region out of the binary, to hand to
+    /// a credential checker. Until it is returned, `flash` covers only the
+    /// footers.
+    pub(crate) fn take_integrity_region(&mut self) -> Option<ReadOnlyFlashToken> {
+        if self.integrity_region_taken {
+            return None;
+        }
+        let token = self.flash.split_off_front(self.footers_offset())?;
+        self.integrity_region_taken = true;
+        Some(token)
+    }
+
+    /// Return the token from `take_integrity_region`. Gives the token back if
+    /// it is not the one that was taken.
+    pub(crate) fn return_integrity_region(
+        &mut self,
+        token: ReadOnlyFlashToken,
+    ) -> Result<(), ReadOnlyFlashToken> {
+        if !self.integrity_region_taken || token.len() != self.footers_offset() {
+            return Err(token);
+        }
+        self.flash.merge_front(token)?;
+        self.integrity_region_taken = false;
+        Ok(())
+    }
+}
+
+/// Prints the package name of a [`ProcessBinary`], borrowing it from flash
+/// only while it is being written out.
+pub struct ProcessBinaryName<'a>(&'a ProcessBinary);
+
+impl fmt::Display for ProcessBinaryName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.with_package_name(|name| f.write_str(name))
     }
 }

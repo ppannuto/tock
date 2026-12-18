@@ -168,13 +168,14 @@ impl<const NUM_PROCS: u8> SyscallDriver for IPC<NUM_PROCS> {
                                     self.data
                                         .kernel
                                         .process_until(|p| {
-                                            let s = p.get_process_name().as_bytes();
                                             // are slices equal?
-                                            if s.len() == slice.len()
-                                                && s.iter()
-                                                    .zip(slice.iter())
-                                                    .all(|(c1, c2)| *c1 == c2.get())
-                                            {
+                                            if p.map_process_name(|name| {
+                                                let s = name.as_bytes();
+                                                s.len() == slice.len()
+                                                    && s.iter()
+                                                        .zip(slice.iter())
+                                                        .all(|(c1, c2)| *c1 == c2.get())
+                                            }) {
                                                 // Return the index of the process which is used for
                                                 // subscribe number
                                                 p.processid()

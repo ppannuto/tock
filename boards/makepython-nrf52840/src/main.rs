@@ -93,7 +93,7 @@ fn baud_rate_reset_bootloader_enter() {
     ));
 }
 
-fn crc(s: &'static str) -> u32 {
+fn crc(s: &str) -> u32 {
     kernel::utilities::helpers::crc32_posix(s.as_bytes())
 }
 

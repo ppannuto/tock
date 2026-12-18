@@ -36,9 +36,18 @@ impl<C: kernel::process_checker::AppCredentialsPolicy<'static>> AppCredentialsPo
     fn check_credentials(
         &self,
         credentials: TbfFooterV2Credentials,
-        binary: &'static [u8],
-    ) -> Result<(), (ErrorCode, TbfFooterV2Credentials, &'static [u8])> {
-        self.checker.check_credentials(credentials, binary)
+        credential_data: &[u8],
+        binary: kernel::process_flash::ReadOnlyFlashToken,
+    ) -> Result<
+        (),
+        (
+            ErrorCode,
+            TbfFooterV2Credentials,
+            kernel::process_flash::ReadOnlyFlashToken,
+        ),
+    > {
+        self.checker
+            .check_credentials(credentials, credential_data, binary)
     }
 
     fn set_client(&self, client: &'static dyn AppCredentialsPolicyClient<'static>) {

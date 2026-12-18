@@ -330,6 +330,60 @@ impl BinaryVersion {
 
 /// This trait represents a generic process that the Tock scheduler can
 /// schedule.
+/// The name of a process, for printing and comparing. The name is borrowed
+/// from the process's flash only while it is printed or compared.
+#[derive(Clone, Copy)]
+pub struct ProcessName<'a>(&'a dyn Process);
+
+impl<'a> ProcessName<'a> {
+    pub fn new(process: &'a dyn Process) -> Self {
+        ProcessName(process)
+    }
+}
+
+impl fmt::Display for ProcessName<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.map_process_name(|name| f.write_str(name))
+    }
+}
+
+impl PartialEq<&str> for ProcessName<'_> {
+    fn eq(&self, other: &&str) -> bool {
+        self.0.map_process_name(|name| name == *other)
+    }
+}
+
+impl PartialEq for ProcessName<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0
+            .map_process_name(|a| other.0.map_process_name(|b| a == b))
+    }
+}
+
+impl<'a> dyn Process + 'a {
+    /// Get the name of the process, to print or compare.
+    pub fn get_process_name(&self) -> ProcessName<'_> {
+        ProcessName(self)
+    }
+
+    /// Lend the name of the process to `f` and return its result.
+    pub fn map_process_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        let mut f = Some(f);
+        let mut result = None;
+        self.with_process_name(&mut |name| {
+            if let Some(f) = f.take() {
+                result = Some(f(name));
+            }
+        });
+        match (result, f) {
+            (Some(result), _) => result,
+            // The process did not call the closure.
+            (None, Some(f)) => f(""),
+            (None, None) => unreachable!(),
+        }
+    }
+}
+
 pub trait Process {
     /// Returns the process's identifier.
     fn processid(&self) -> ProcessId;
@@ -351,8 +405,13 @@ pub trait Process {
     /// Returns how many times this process has been restarted.
     fn get_restart_count(&self) -> usize;
 
-    /// Get the name of the process. Used for IPC.
-    fn get_process_name(&self) -> &'static str;
+    /// Lend the name of the process to `f`, which is called exactly once.
+    /// Used for IPC.
+    ///
+    /// The name is stored in the process's flash, which the process lends
+    /// only for the duration of a closure. Use `get_process_name()` (to print
+    /// or compare the name) or `map_process_name()` on a `&dyn Process`.
+    fn with_process_name(&self, f: &mut dyn FnMut(&str));
 
     /// Return if there are any Tasks (upcalls/IPC requests) enqueued for the
     /// process.

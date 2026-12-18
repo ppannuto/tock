@@ -73,7 +73,7 @@ pub fn parse_tbf_header_lengths(
 pub fn parse_tbf_header(
     header: &[u8],
     version: u16,
-) -> Result<types::TbfHeader<'_>, types::TbfParseError> {
+) -> Result<types::TbfHeader, types::TbfParseError> {
     match version {
         2 => {
             // Get the required base. This will succeed because we parsed the
@@ -124,11 +124,11 @@ pub fn parse_tbf_header(
                 // options.
                 let mut main_pointer: Option<types::TbfHeaderV2Main> = None;
                 let mut program_pointer: Option<types::TbfHeaderV2Program> = None;
-                let mut wfr_pointer: Option<&[u8]> = None;
-                let mut app_name_str = "";
-                let mut fixed_address_pointer: Option<&[u8]> = None;
-                let mut permissions_pointer: Option<&[u8]> = None;
-                let mut storage_permissions_pointer: Option<&[u8]> = None;
+                let mut wfr_pointer: Option<types::TbfSpan> = None;
+                let mut app_name_span = types::TbfSpan::default();
+                let mut fixed_address_pointer: Option<types::TbfHeaderV2FixedAddresses> = None;
+                let mut permissions_pointer: Option<types::TbfSpan> = None;
+                let mut storage_permissions_pointer: Option<types::TbfSpan> = None;
                 let mut kernel_version: Option<types::TbfHeaderV2KernelVersion> = None;
                 let mut short_id: Option<types::TbfHeaderV2ShortId> = None;
 
@@ -143,6 +143,11 @@ pub fn parse_tbf_header(
                     remaining = remaining
                         .get(4..)
                         .ok_or(types::TbfParseError::NotEnoughFlash)?;
+                    // Where this TLV's value is, from the start of the TBF.
+                    let value_span = types::TbfSpan::new(
+                        header.len() - remaining.len(),
+                        tlv_header.length as usize,
+                    )?;
 
                     match tlv_header.tipe {
                         types::TbfHeaderTypes::TbfHeaderMain => {
@@ -189,11 +194,11 @@ pub fn parse_tbf_header(
                                 >())
                             {
                                 // Capture a slice with just the wfr information.
-                                let wfr_slice = remaining
+                                remaining
                                     .get(0..tlv_header.length as usize)
                                     .ok_or(types::TbfParseError::NotEnoughFlash)?;
 
-                                wfr_pointer = Some(wfr_slice);
+                                wfr_pointer = Some(value_span);
                             } else {
                                 return Err(types::TbfParseError::BadTlvEntry(
                                     tlv_header.tipe as usize,
@@ -207,8 +212,8 @@ pub fn parse_tbf_header(
                                 .ok_or(types::TbfParseError::NotEnoughFlash)?;
 
                             str::from_utf8(name_buf)
-                                .map(|name_str| {
-                                    app_name_str = name_str;
+                                .map(|_name_str| {
+                                    app_name_span = value_span;
                                 })
                                 .or(Err(types::TbfParseError::BadProcessName))?;
                         }
@@ -219,7 +224,8 @@ pub fn parse_tbf_header(
                                 fixed_address_pointer = Some(
                                     remaining
                                         .get(0..entry_len)
-                                        .ok_or(types::TbfParseError::NotEnoughFlash)?,
+                                        .ok_or(types::TbfParseError::NotEnoughFlash)?
+                                        .try_into()?,
                                 );
                             } else {
                                 return Err(types::TbfParseError::BadTlvEntry(
@@ -229,19 +235,17 @@ pub fn parse_tbf_header(
                         }
 
                         types::TbfHeaderTypes::TbfHeaderPermissions => {
-                            permissions_pointer = Some(
-                                remaining
-                                    .get(0..tlv_header.length as usize)
-                                    .ok_or(types::TbfParseError::NotEnoughFlash)?,
-                            );
+                            remaining
+                                .get(0..tlv_header.length as usize)
+                                .ok_or(types::TbfParseError::NotEnoughFlash)?;
+                            permissions_pointer = Some(value_span);
                         }
 
                         types::TbfHeaderTypes::TbfHeaderStoragePermissions => {
-                            storage_permissions_pointer = Some(
-                                remaining
-                                    .get(0..tlv_header.length as usize)
-                                    .ok_or(types::TbfParseError::NotEnoughFlash)?,
-                            );
+                            remaining
+                                .get(0..tlv_header.length as usize)
+                                .ok_or(types::TbfParseError::NotEnoughFlash)?;
+                            storage_permissions_pointer = Some(value_span);
                         }
 
                         types::TbfHeaderTypes::TbfHeaderKernelVersion => {
@@ -293,7 +297,7 @@ pub fn parse_tbf_header(
                     base: tbf_header_base,
                     main: main_pointer,
                     program: program_pointer,
-                    package_name: Some(app_name_str),
+                    package_name: Some(app_name_span),
                     writeable_regions: wfr_pointer,
                     fixed_addresses: fixed_address_pointer,
                     permissions: permissions_pointer,
@@ -309,8 +313,12 @@ pub fn parse_tbf_header(
     }
 }
 
+/// Parse the footer at the start of `footers`, which is `offset` bytes from
+/// the start of the TBF. The returned credential stores where its data is
+/// (relative to the start of the TBF), not a borrow of it.
 pub fn parse_tbf_footer(
-    footers: &'static [u8],
+    footers: &[u8],
+    offset: usize,
 ) -> Result<(types::TbfFooterV2Credentials, u32), types::TbfParseError> {
     let mut remaining = footers;
     let tlv_header: types::TbfTlv = remaining
@@ -322,10 +330,12 @@ pub fn parse_tbf_footer(
         .ok_or(types::TbfParseError::NotEnoughFlash)?;
     match tlv_header.tipe {
         types::TbfHeaderTypes::TbfFooterCredentials => {
-            let credential: types::TbfFooterV2Credentials = remaining
-                .get(0..tlv_header.length as usize)
-                .ok_or(types::TbfParseError::NotEnoughFlash)?
-                .try_into()?;
+            let credential = types::TbfFooterV2Credentials::parse(
+                remaining
+                    .get(0..tlv_header.length as usize)
+                    .ok_or(types::TbfParseError::NotEnoughFlash)?,
+                offset + 4,
+            )?;
             // Check length here
             let length = tlv_header.length;
             Ok((credential, length as u32))

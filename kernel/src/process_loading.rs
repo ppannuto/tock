@@ -826,10 +826,10 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
         if config::CONFIG.debug_process_credentials {
             debug!(
                 "Loading: ProcessBinary {}({:#02x}) does{} block {}({:#02x})",
-                pb2.header.get_package_name().unwrap_or(""),
+                pb2.name(),
                 pb2.flash.as_ptr() as usize,
                 if blocks { "" } else { " not" },
-                pb1.header.get_package_name().unwrap_or(""),
+                pb1.name(),
                 pb1.flash.as_ptr() as usize,
             );
         }
@@ -866,7 +866,7 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
                 process.get_process_name(),
                 process.get_addresses().flash_start,
                 if blocks { "" } else { " not" },
-                pb.header.get_package_name().unwrap_or(""),
+                pb.name(),
                 pb.flash.as_ptr() as usize,
             );
         }
@@ -1376,7 +1376,7 @@ impl<C: Chip, D: ProcessStandardDebug> crate::process_checker::ProcessCheckerMac
                 if config::CONFIG.debug_load_processes {
                     debug!(
                         "Loading: Check succeeded for process {}",
-                        process_binary.header.get_package_name().unwrap_or("")
+                        process_binary.name()
                     );
                 }
                 // Save the checked process binary now that we know it is valid.
@@ -1398,7 +1398,7 @@ impl<C: Chip, D: ProcessStandardDebug> crate::process_checker::ProcessCheckerMac
                 if config::CONFIG.debug_load_processes {
                     debug!(
                         "Loading: Process {} check failed {:?}",
-                        process_binary.header.get_package_name().unwrap_or(""),
+                        process_binary.name(),
                         e
                     );
                 }

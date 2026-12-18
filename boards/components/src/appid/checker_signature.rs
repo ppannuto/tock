@@ -13,6 +13,8 @@ macro_rules! app_checker_signature_component_static {
     ($S:ty, $H:ty, $HASH_LEN:expr, $SIGNATURE_LEN:expr $(,)?) => {{
         let hash_buffer = kernel::static_buf!([u8; $HASH_LEN]);
         let signature_buffer = kernel::static_buf!([u8; $SIGNATURE_LEN]);
+        let chunk_buffer =
+            kernel::static_buf!([u8; $crate::appid::checker_signature::CHUNK_LEN]);
         let checker = kernel::static_buf!(
             capsules_system::process_checker::signature::AppCheckerSignature<
                 'static,
@@ -23,9 +25,12 @@ macro_rules! app_checker_signature_component_static {
             >
         );
 
-        (checker, hash_buffer, signature_buffer)
+        (checker, hash_buffer, signature_buffer, chunk_buffer)
     }};
 }
+
+/// Size of the RAM buffer the binary is copied through to reach the hasher.
+pub const CHUNK_LEN: usize = 256;
 
 pub type AppCheckerSignatureComponentType<S, H, const HASH_LEN: usize, const SIGNATURE_LEN: usize> =
     capsules_system::process_checker::signature::AppCheckerSignature<
@@ -91,6 +96,7 @@ impl<
         >,
         &'static mut MaybeUninit<[u8; HASH_LEN]>,
         &'static mut MaybeUninit<[u8; SIGNATURE_LEN]>,
+        &'static mut MaybeUninit<[u8; CHUNK_LEN]>,
     );
 
     type Output = &'static capsules_system::process_checker::signature::AppCheckerSignature<
@@ -104,6 +110,7 @@ impl<
     fn finalize(self, s: Self::StaticInput) -> Self::Output {
         let hash_buffer = s.1.write([0; HASH_LEN]);
         let signature_buffer = s.2.write([0; SIGNATURE_LEN]);
+        let chunk_buffer = s.3.write([0; CHUNK_LEN]);
 
         let checker = s.0.write(
             capsules_system::process_checker::signature::AppCheckerSignature::new(
@@ -111,6 +118,7 @@ impl<
                 self.verifier,
                 hash_buffer,
                 signature_buffer,
+                chunk_buffer,
                 self.credential_type,
             ),
         );

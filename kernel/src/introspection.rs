@@ -75,14 +75,22 @@ impl KernelInfo {
         count.get()
     }
 
-    /// Get the name of the process.
-    pub fn process_name(
+    /// Lend the name of the process (or "unknown") to `f`.
+    pub fn with_process_name<R>(
         &self,
         app: ProcessId,
         _capability: &dyn ProcessManagementCapability,
-    ) -> &'static str {
-        self.kernel
-            .process_map_or("unknown", app, |process| process.get_process_name())
+        f: impl FnOnce(&str) -> R,
+    ) -> R {
+        let mut f = Some(f);
+        let result = self.kernel.process_map_or(None, app, |process| {
+            f.take().map(|f| process.map_process_name(f))
+        });
+        match (result, f) {
+            (Some(result), _) => result,
+            (None, Some(f)) => f("unknown"),
+            (None, None) => unreachable!(),
+        }
     }
 
     /// Returns the number of syscalls the app has called.
