@@ -97,6 +97,7 @@ pub trait CortexMVariant {
     unsafe fn switch_to_user(
         user_stack: *const usize,
         process_regs: &mut [usize; 8],
+        process_flash: *const u8,
     ) -> *const usize;
 
     /// Format and display architecture-specific state useful for debugging.

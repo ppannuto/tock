@@ -363,6 +363,7 @@ impl<I: InterruptController> kernel::syscall::UserspaceKernelBoundary for SysCal
         _accessible_memory_start: *const u8,
         _app_brk: *const u8,
         state: &mut RiscvStoredState,
+        process_flash: &[u8],
     ) -> (ContextSwitchReason, Option<*const u8>) {
         use core::arch::asm;
         // We need to ensure that the compiler does not reorder
@@ -761,7 +762,11 @@ impl<I: InterruptController> kernel::syscall::UserspaceKernelBoundary for SysCal
             // for `a0` / `x10`. By making it retain the value of `&mut state`,
             // which we need to stack manually anyway, we can avoid Rust/LLVM
             // stacking it redundantly for us.
-            out("x1") _, out("x5") _, out("x6") _, out("x7") _, out("x11") _,
+            out("x1") _, out("x5") _, out("x6") _, out("x7") _,
+            // SCRATCH [ctx-switch-borrow]: the pointer to the process's flash
+            // enters the assembly here; the template does not use it (a1 is
+            // loaded from the process's saved registers).
+            inout("x11") process_flash.as_ptr() => _,
             out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("x16") _,
             out("x17") _, out("x18") _, out("x19") _, out("x20") _, out("x21") _,
             out("x22") _, out("x23") _, out("x24") _, out("x25") _, out("x26") _,
@@ -821,6 +826,7 @@ impl<I: InterruptController> kernel::syscall::UserspaceKernelBoundary for SysCal
         _accessible_memory_start: *const u8,
         _app_brk: *const u8,
         _state: &mut RiscvStoredState,
+        _process_flash: &[u8],
     ) -> (ContextSwitchReason, Option<*const u8>) {
         // Convince lint that 'mcause' and 'R_A4' are used during test build
         let _cause = mcause::Trap::from(_state.mcause);

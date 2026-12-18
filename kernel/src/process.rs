@@ -648,6 +648,22 @@ pub trait Process {
         Err(token)
     }
 
+    /// SCRATCH [allow-ro-enter]: Lend `[addr, addr + len)` to `f` as a
+    /// read-only process slice, if that range is flash this process owns
+    /// through a token. `f` is called at most once, and only when the result
+    /// is [`FlashBufferLend::Lent`].
+    ///
+    /// The default is for process implementations that do not own flash
+    /// through tokens: every buffer is read through its stored pointer.
+    fn with_flash_buffer(
+        &self,
+        _addr: usize,
+        _len: usize,
+        _f: &mut dyn FnMut(&crate::processbuffer::ReadableProcessSlice),
+    ) -> FlashBufferLend {
+        FlashBufferLend::NotFlash
+    }
+
     /// Get the completion code if the process has previously terminated.
     ///
     /// ## Returns
@@ -1034,6 +1050,19 @@ pub trait Process {
 #[derive(Copy, Clone)]
 pub struct ProcessCustomGrantIdentifier {
     pub(crate) offset: usize,
+}
+
+/// SCRATCH [allow-ro-enter]: What [`Process::with_flash_buffer`] did.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FlashBufferLend {
+    /// The range is in the process's flash, and the closure was called.
+    Lent,
+    /// The range is not flash that the process owns through a token (for
+    /// example, it is in the process's RAM). The closure was not called.
+    NotFlash,
+    /// The range is in the process's flash, but the token for it is away
+    /// (with a writer, or gone for good). The closure was not called.
+    Away,
 }
 
 /// Error types related to processes.

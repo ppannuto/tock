@@ -52,14 +52,16 @@ impl cortexm::CortexMVariant for CortexM33 {
     unsafe fn switch_to_user(
         user_stack: *const usize,
         process_regs: &mut [usize; 8],
+        process_flash: *const u8,
     ) -> *const usize {
-        unsafe { cortexv7m::switch_to_user_arm_v7m(user_stack, process_regs) }
+        unsafe { cortexv7m::switch_to_user_arm_v7m(user_stack, process_regs, process_flash) }
     }
 
     #[cfg(not(all(target_arch = "arm", target_os = "none")))]
     unsafe fn switch_to_user(
         _user_stack: *const usize,
         _process_regs: &mut [usize; 8],
+        _process_flash: *const u8,
     ) -> *const usize {
         unimplemented!()
     }

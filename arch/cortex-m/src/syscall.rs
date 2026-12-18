@@ -445,9 +445,21 @@ impl<A: CortexMVariant> kernel::syscall::UserspaceKernelBoundary for SysCall<A> 
         accessible_memory_start: *const u8,
         app_brk: *const u8,
         state: &mut CortexMStoredState,
+        process_flash: &[u8],
     ) -> (kernel::syscall::ContextSwitchReason, Option<*const u8>) {
-        let new_stack_pointer =
-            unsafe { A::switch_to_user(state.psp as *const usize, &mut state.regs) };
+        // SCRATCH [ctx-switch-borrow]: the pointer to the process's flash
+        // goes into the assembly that enters userspace. `process_flash`
+        // stays borrowed until this function returns.
+        //
+        // (`state.psp as *const usize` is the same int-to-pointer question
+        // for the process's RAM; not addressed.)
+        let new_stack_pointer = unsafe {
+            A::switch_to_user(
+                state.psp as *const usize,
+                &mut state.regs,
+                process_flash.as_ptr(),
+            )
+        };
 
         // We need to keep track of the current stack pointer.
         state.psp = new_stack_pointer as usize;
@@ -499,21 +511,28 @@ impl<A: CortexMVariant> kernel::syscall::UserspaceKernelBoundary for SysCall<A> 
             };
 
             // Get the actual SVC number.
-            // Use the PC from the stack as a *const u16 (i.e. we're treating instructions as
-            // u16).
-            let pcptr: *const u16 = state.yield_pc as *const u16;
-
-            // SAFETY: ARM architecture specifications dictate that the PC we
-            // see is one past the instruction that caused the SVC entry, so
-            // decrementing the PC as a pointer and reading that memory will be
-            // valid per the architecture rules.
-            let svc_instr = unsafe {
-                // The svc instruction is the last instruction before the PC, and
-                // should be 16 bits. Get a pointer to the instruction before the PC
-                // value.
-                let pcprev_ptr = pcptr.sub(1);
-                // Read the instruction by with the PC-minus-one pointer.
-                ptr::read(pcprev_ptr)
+            //
+            // ARM architecture specifications dictate that the PC we see is
+            // one past the instruction that caused the SVC entry, so the
+            // `svc` instruction is the 16 bits before the PC.
+            //
+            // SCRATCH [ctx-switch-borrow]: the saved PC is an integer from
+            // the process's stack. It is only used as an address: the
+            // instruction is read through the borrowed flash slice, at the
+            // PC's offset in it. A PC outside the process's flash has no
+            // instruction the kernel may read (upstream read it through an
+            // int-to-pointer cast, wherever it pointed), and is a fault.
+            let svc_instr = state
+                .yield_pc
+                .checked_sub(2)
+                .and_then(|addr| addr.checked_sub(process_flash.as_ptr().addr()))
+                .and_then(|offset| process_flash.get(offset..offset.checked_add(2)?))
+                .map(|b| u16::from_le_bytes([b[0], b[1]]));
+            let Some(svc_instr) = svc_instr else {
+                return (
+                    kernel::syscall::ContextSwitchReason::Fault,
+                    Some(new_stack_pointer.cast()),
+                );
             };
 
             // The SVC num is the lower 8 bits of the instruction.

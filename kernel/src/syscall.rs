@@ -631,11 +631,21 @@ pub trait UserspaceKernelBoundary {
     /// Calling this function requires that the MPU is properly configured for
     /// the process being switched to (as specified by a previous call to
     /// [`UserspaceKernelBoundary::set_process_function`]).
+    ///
+    /// SCRATCH [ctx-switch-borrow]: `process_flash` is all of the flash the
+    /// process may read and execute, borrowed from the process's flash
+    /// tokens for the duration of this call (empty for a process
+    /// implementation without flash tokens). The implementation must pass a
+    /// pointer derived from it into the code that enters userspace, so that
+    /// the process's reads of its flash are accesses through that pointer,
+    /// and must read process flash itself (e.g. to decode the instruction
+    /// at the saved PC) only through this slice.
     unsafe fn switch_to_process(
         &self,
         accessible_memory_start: *const u8,
         app_brk: *const u8,
         state: &mut Self::StoredState,
+        process_flash: &[u8],
     ) -> (ContextSwitchReason, Option<*const u8>);
 
     /// Display architecture specific (e.g. CPU registers or status flags) data

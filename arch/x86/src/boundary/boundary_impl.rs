@@ -181,7 +181,13 @@ impl UserspaceKernelBoundary for Boundary {
         accessible_memory_start: *const u8,
         app_brk: *const u8,
         state: &mut Self::StoredState,
+        _process_flash: &[u8],
     ) -> (ContextSwitchReason, Option<*const u8>) {
+        // TODO(scratch): [ctx-switch-borrow] not done for x86: the flash
+        // stays borrowed for this call, but no pointer derived from it is
+        // passed to `switch_to_user` (a `naked` cdecl function; it would
+        // take a third, unused argument).
+
         // Sanity check: don't try to run a faulted app
         if state.exception != 0 || state.err_code != 0 {
             let stack_ptr = state.esp as *mut u8;

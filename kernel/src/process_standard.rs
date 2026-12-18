@@ -32,7 +32,9 @@ use crate::process::{ProcessAddresses, ProcessSizes, ShortId};
 use crate::process::{State, StoppedState};
 use crate::process_binary::ProcessBinaryError;
 use crate::process_checker::AcceptedCredential;
-use crate::process_flash::{ProgrammableFlashToken, ReadOnlyFlashToken};
+use crate::process_flash::{
+    ProgrammableFlashToken, ProgrammableFlashTokenCell, ReadOnlyFlashToken, ReadOnlyFlashTokenCell,
+};
 use crate::process_loading::ProcessLoadError;
 use crate::process_policies::ProcessFaultPolicy;
 use crate::process_policies::ProcessStandardStoragePermissionsPolicy;
@@ -507,7 +509,7 @@ pub struct ProcessStandard<'a, C: 'static + Chip, D: 'static + ProcessStandardDe
     /// It is in a cell so that the process can give its flash back when it
     /// is removed (`release_flash`). While the process is live, this token
     /// never leaves.
-    flash_header: MapCell<ReadOnlyFlashToken>,
+    flash_header: ReadOnlyFlashTokenCell,
 
     /// The token for the rest of the process's flash, which the process may
     /// write through the app flash driver. It is absent while a writer has
@@ -519,7 +521,7 @@ pub struct ProcessStandard<'a, C: 'static + Chip, D: 'static + ProcessStandardDe
     /// [two-sections]: this range includes the TBF footers (and so the data
     /// of `credential`). They are deliberately NOT a third, read-only
     /// section: nothing in the kernel reads them after loading.
-    flash_app: MapCell<ProgrammableFlashToken>,
+    flash_app: ProgrammableFlashTokenCell,
 
     /// [flash-addrs] The process's flash range as plain addresses, for the
     /// MPU, syscall checks and debug output. These stay valid while a token
@@ -578,6 +580,11 @@ pub struct ProcessStandard<'a, C: 'static + Chip, D: 'static + ProcessStandardDe
     /// been restarted. This is used by some `ProcessRestartPolicy`s to
     /// determine if the process should be restarted or not.
     restart_count: Cell<usize>,
+
+    /// SCRATCH [split-sections]: a (re)start was requested while part of the
+    /// process's flash was with a writer. It happens when the token returns
+    /// (`return_flash_app`).
+    restart_pending: Cell<bool>,
 
     /// The completion code set by the process when it last exited, restarted,
     /// or was terminated. If the process is has never terminated, then the
@@ -670,12 +677,17 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
     }
 
     fn ready(&self) -> bool {
-        match self.state.get() {
+        // SCRATCH [split-sections]: a process is not ready while any of its
+        // flash is with a writer. Its state, queued upcalls and pending
+        // syscall return value are untouched, so it picks up where it was
+        // once the token is back. Schedulers and the `do_process` loop both
+        // ask `ready()` (the latter before every switch).
+        (match self.state.get() {
             State::Running => true,
             State::YieldedFor(_) => self.is_yield_wait_for_ready.get(),
             State::Yielded => self.tasks.map_or(false, |ring_buf| ring_buf.has_elements()),
             _ => false,
-        }
+        }) && self.has_all_flash()
     }
 
     fn remove_pending_upcalls(&self, upcall_id: UpcallId) -> usize {
@@ -806,6 +818,13 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
             return;
         }
 
+        // SCRATCH [split-sections]: without all of its flash the process
+        // cannot be reset; do it when the token returns.
+        if !self.has_all_flash() {
+            self.restart_pending.set(self.flash_header.is_some());
+            return;
+        }
+
         // Reset to start the process.
         if let Ok(()) = self.reset() {
             self.state.set(State::Yielded);
@@ -822,6 +841,14 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
         // Terminate the process, freeing its state and removing any
         // pending tasks from the scheduler's queue.
         self.terminate(completion_code);
+
+        // SCRATCH [split-sections]: without all of its flash the process
+        // cannot be reset; stay terminated and restart when the token
+        // returns (`return_flash_app`).
+        if !self.has_all_flash() {
+            self.restart_pending.set(self.flash_header.is_some());
+            return;
+        }
 
         // If there is a kernel policy that controls restarts, it should be
         // implemented here. For now, always restart.
@@ -889,6 +916,38 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
         _cap: &dyn crate::capabilities::ProcessFlashTakeCapability,
     ) -> Result<(), ProgrammableFlashToken> {
         self.return_flash_app(token)
+    }
+
+    fn with_flash_buffer(
+        &self,
+        addr: usize,
+        len: usize,
+        f: &mut dyn FnMut(&crate::processbuffer::ReadableProcessSlice),
+    ) -> crate::process::FlashBufferLend {
+        use crate::process::FlashBufferLend;
+        let Some(end) = addr.checked_add(len) else {
+            return FlashBufferLend::NotFlash;
+        };
+        if end <= self.flash_start_addr || addr >= self.flash_end_addr {
+            return FlashBufferLend::NotFlash;
+        }
+        // The range touches this process's flash. Only buffers inside the
+        // programmable section are ever created
+        // (`in_app_flash_memory`); anything else is refused.
+        if addr < self.flash_non_protected_start_addr || end > self.flash_end_addr {
+            return FlashBufferLend::Away;
+        }
+        let offset = addr - self.flash_non_protected_start_addr;
+        self.flash_app.with(|token| match token {
+            None => FlashBufferLend::Away,
+            Some(token) => token.with_process_slice(|flash| match flash.get(offset..offset + len) {
+                Some(buffer) => {
+                    f(buffer);
+                    FlashBufferLend::Lent
+                }
+                None => FlashBufferLend::Away,
+            }),
+        })
     }
 
     fn get_restart_count(&self) -> usize {
@@ -1623,29 +1682,48 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
             return None;
         }
 
-        let (switch_reason, stack_pointer) =
-            self.stored_state.map_or((None, None), |stored_state| {
-                // Switch to the process.
-                //
-                // SAFETY: We guarantee that the memory pointers we pass are valid,
-                // ensuring this context switch is safe. We know this because we use
-                // the start of process memory and the current `app_break`, and that
-                // range is accessible to the process. Therefore we encapsulate the
-                // `unsafe`. Also, the safety requirements for `switch_to` ensure
-                // the MPU is correctly configured.
-                //
-                // TODO(strict-prov): [ctx-switch-borrow] [split-sections] The
-                // process reads and executes its flash while it runs. Borrow
-                // all of its flash tokens for the switch, and pass a pointer
-                // derived from them into the context switch.
-                unsafe {
-                    let (switch_reason, optional_stack_pointer) = self
-                        .chip
-                        .userspace_kernel_boundary()
-                        .switch_to_process(self.mem_start(), self.app_break.get(), stored_state);
-                    (Some(switch_reason), optional_stack_pointer)
-                }
-            });
+        // SCRATCH [ctx-switch-borrow]: The process reads and executes its
+        // flash while it runs. Both of its flash tokens are borrowed for the
+        // whole switch (so neither can be taken by a writer until the
+        // process is back in the kernel), and lent as one slice to the
+        // context switch, which passes a pointer derived from it to the
+        // assembly that enters userspace. If either token is away, the
+        // process is not switched to at all.
+        let (switch_reason, stack_pointer) = self
+            .flash_header
+            .with(|header| {
+                self.flash_app.with(|app| {
+                    crate::process_flash::with_joined_bytes(header?, app?, |flash| {
+                        self.stored_state.map_or((None, None), |stored_state| {
+                            // Switch to the process.
+                            //
+                            // SAFETY: We guarantee that the memory pointers
+                            // we pass are valid, ensuring this context switch
+                            // is safe. We know this because we use the start
+                            // of process memory and the current `app_break`,
+                            // and that range is accessible to the process.
+                            // Therefore we encapsulate the `unsafe`. Also,
+                            // the safety requirements for `switch_to` ensure
+                            // the MPU is correctly configured. `flash` is
+                            // all of the process's flash, borrowed from its
+                            // tokens for the duration of the call.
+                            unsafe {
+                                let (switch_reason, optional_stack_pointer) = self
+                                    .chip
+                                    .userspace_kernel_boundary()
+                                    .switch_to_process(
+                                        self.mem_start(),
+                                        self.app_break.get(),
+                                        stored_state,
+                                        flash,
+                                    );
+                                (Some(switch_reason), optional_stack_pointer)
+                            }
+                        })
+                    })
+                })
+            })
+            .unwrap_or((None, None));
 
         // If the UKB implementation passed us a stack pointer, update our
         // debugging state. This is completely optional.
@@ -2359,8 +2437,9 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                 grant_pointers: MapCell::new(grant_pointers),
 
                 credential: pb.credential.get(),
-                flash_header: MapCell::new(flash_header),
-                flash_app: MapCell::new(flash_app),
+                flash_header: ReadOnlyFlashTokenCell::new(flash_header),
+                flash_app: ProgrammableFlashTokenCell::new(flash_app),
+                restart_pending: Cell::new(false),
                 flash_start_addr: flash_start_addr,
                 flash_non_protected_start_addr: flash_non_protected_start_addr,
                 flash_end_addr: flash_end_addr,
@@ -2864,19 +2943,10 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// Lend the TBF header and protected region to `f`, or `None` if the
     /// process has given its flash back.
     fn with_header_bytes<R>(&self, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
-        // `MapCell::map` consumes its closure only if the cell is full, so
-        // `f` is threaded through an `Option`.
-        let mut f = Some(f);
-        let r = self.flash_header.map(|token| {
-            let f = f.take();
-            token.with_bytes(|tbf| f.map(|f| f(Some(tbf))))
-        });
-        match (r.flatten(), f) {
-            (Some(r), _) => r,
-            (None, Some(f)) => f(None),
-            // Not reachable: either the closure ran, or `f` is still here.
-            (None, None) => unreachable!(),
-        }
+        self.flash_header.with(|token| match token {
+            Some(token) => token.with_bytes(|tbf| f(Some(tbf))),
+            None => f(None),
+        })
     }
 
     /// The start of the flash region allocated for this process, as a
@@ -2885,10 +2955,10 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// flash region; if the process has given its flash back, it is only an
     /// address.
     fn flash_start(&self) -> *const u8 {
-        self.flash_header
-            .map_or(ptr::without_provenance(self.flash_start_addr), |t| {
-                t.as_ptr()
-            })
+        self.flash_header.with(|t| match t {
+            Some(t) => t.as_ptr(),
+            None => ptr::without_provenance(self.flash_start_addr),
+        })
     }
 
     /// Get the first address of process's flash that isn't protected by the
@@ -2914,9 +2984,9 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// Take the token for the programmable section of the process's flash,
     /// to move it to a writer. The process's flash addresses stay valid.
     ///
-    /// TODO(strict-prov): [split-sections] The process must not run until
-    /// `return_flash_app`; today only `reset` checks that
-    /// (`has_all_flash`).
+    /// [split-sections] The process is not `ready()` and is not switched to
+    /// until `return_flash_app`. Fails while the token is lent (the kernel
+    /// is inside a borrow of this process's flash).
     pub(crate) fn take_flash_app(&self) -> Option<ProgrammableFlashToken> {
         self.flash_app.take()
     }
@@ -2927,15 +2997,22 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
         &self,
         token: ProgrammableFlashToken,
     ) -> Result<(), ProgrammableFlashToken> {
-        if self.flash_app.is_some()
-            || token.addr() != self.flash_non_protected_start_addr
+        if token.addr() != self.flash_non_protected_start_addr
             || token.end_addr() != self.flash_end_addr
         {
             // TODO(scratch): this compares addresses only, not the region
             // root; `FlashToken` has no public way to ask "same region?".
             return Err(token);
         }
-        self.flash_app.put(token);
+        self.flash_app.put(token)?;
+
+        // SCRATCH [split-sections]: a restart that was requested while the
+        // token was away happens now.
+        if self.restart_pending.take() && self.state.get() == State::Terminated {
+            if let Ok(()) = self.reset() {
+                self.state.set(State::Yielded);
+            }
+        }
         Ok(())
     }
 
@@ -2946,8 +3023,13 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
         if !self.has_all_flash() {
             return None;
         }
-        let header = self.flash_header.take()?.into_programmable_internal();
-        let app = self.flash_app.take()?;
+        let header = self.flash_header.take()?;
+        let Some(app) = self.flash_app.take() else {
+            // Lent right now; keep both.
+            let _ = self.flash_header.put(header);
+            return None;
+        };
+        let header = header.into_programmable_internal();
         // Cannot fail: the two were split from one token in `create`.
         header.merge(app).ok()
     }

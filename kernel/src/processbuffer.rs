@@ -58,7 +58,7 @@ use crate::process::{self, ProcessId};
 /// [`WriteableProcessSlice`]s to be in scope at the same time, as they use
 /// interior mutability, and their memory is not accessed in parallel by
 /// userspace or other programs running concurrently.
-unsafe fn raw_processbuf_to_roprocessslice<'a>(
+pub(crate) unsafe fn raw_processbuf_to_roprocessslice<'a>(
     ptr: *const u8,
     len: usize,
 ) -> &'a ReadableProcessSlice {
@@ -432,9 +432,12 @@ unsafe impl ReadableProcessBuffer for ReadOnlyProcessBuffer {
     /// This verifies the process is still valid before accessing the underlying
     /// memory.
     ///
-    /// TODO(strict-prov): [allow-ro-enter] A buffer may point into process
-    /// flash. Read it through the process's flash token, and fail if that
-    /// token is with a writer, rather than through `self.ptr`.
+    /// SCRATCH [allow-ro-enter]: A buffer may point into process flash
+    /// (apps allow `const` data). The process is asked first: if the range
+    /// is flash it owns through a token, the bytes are lent through that
+    /// token (never through `self.ptr`, which is only used as an address),
+    /// and this fails with `AlreadyInUse` while the token is with a writer.
+    /// RAM-backed buffers keep using `self.ptr`.
     fn enter<F, R>(&self, fun: F) -> Result<R, process::Error>
     where
         F: FnOnce(&ReadableProcessSlice) -> R,
@@ -443,26 +446,53 @@ unsafe impl ReadableProcessBuffer for ReadOnlyProcessBuffer {
             None => Err(process::Error::NoSuchApp),
             Some(pid) => pid
                 .kernel
-                .process_map_or(Err(process::Error::NoSuchApp), pid, |_| {
-                    // SAFETY: `kernel.process_map_or()` validates that
-                    // the process still exists and its memory is still
-                    // valid. In particular, `Process` tracks the "high water
-                    // mark" of memory that the process has `allow`ed to the
-                    // kernel. Because `Process` does not feature an API to
-                    // move the "high water mark" down again, which would be
-                    // called once a `ProcessBuffer` has been passed back into
-                    // the kernel, a given `Process` implementation must assume
-                    // that the memory described by a once-allowed
-                    // `ProcessBuffer` is still in use, and thus will not
-                    // permit the process to free any memory after it has
-                    // been `allow`ed to the kernel once. This guarantees
-                    // that the buffer is safe to convert into a slice
-                    // here. For more information, refer to the
-                    // comment and subsequent discussion on tock/tock#2632:
-                    // https://github.com/tock/tock/pull/2632#issuecomment-869974365
-                    Ok(fun(unsafe {
-                        raw_processbuf_to_roprocessslice(self.ptr, self.len)
-                    }))
+                .process_map_or(Err(process::Error::NoSuchApp), pid, |process| {
+                    // The closure crosses `dyn Process` as a `dyn FnMut`, so
+                    // the `FnOnce` and its result travel in `Option`s.
+                    let mut fun = Some(fun);
+                    let mut ret = None;
+                    let lend = if self.len == 0 {
+                        // Any pointer is allowed for an empty buffer.
+                        process::FlashBufferLend::NotFlash
+                    } else {
+                        process.with_flash_buffer(self.ptr.addr(), self.len, &mut |slice| {
+                            if let Some(fun) = fun.take() {
+                                ret = Some(fun(slice));
+                            }
+                        })
+                    };
+                    match lend {
+                        process::FlashBufferLend::Lent => ret.ok_or(process::Error::KernelError),
+                        process::FlashBufferLend::Away => Err(process::Error::AlreadyInUse),
+                        process::FlashBufferLend::NotFlash => {
+                            let fun = fun.take().ok_or(process::Error::KernelError)?;
+                            // SAFETY: `kernel.process_map_or()` validates that
+                            // the process still exists and its memory is still
+                            // valid. In particular, `Process` tracks the "high water
+                            // mark" of memory that the process has `allow`ed to the
+                            // kernel. Because `Process` does not feature an API to
+                            // move the "high water mark" down again, which would be
+                            // called once a `ProcessBuffer` has been passed back into
+                            // the kernel, a given `Process` implementation must assume
+                            // that the memory described by a once-allowed
+                            // `ProcessBuffer` is still in use, and thus will not
+                            // permit the process to free any memory after it has
+                            // been `allow`ed to the kernel once. This guarantees
+                            // that the buffer is safe to convert into a slice
+                            // here. For more information, refer to the
+                            // comment and subsequent discussion on tock/tock#2632:
+                            // https://github.com/tock/tock/pull/2632#issuecomment-869974365
+                            //
+                            // SCRATCH: this is process RAM (or a process
+                            // implementation without flash tokens). `self.ptr`
+                            // came from a syscall register; the same
+                            // int-to-pointer question exists for RAM and is
+                            // not addressed here.
+                            Ok(fun(unsafe {
+                                raw_processbuf_to_roprocessslice(self.ptr, self.len)
+                            }))
+                        }
+                    }
                 }),
         }
     }

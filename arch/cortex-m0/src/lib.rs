@@ -453,6 +453,7 @@ impl cortexm::CortexMVariant for CortexM0 {
     unsafe fn switch_to_user(
         _user_stack: *const usize,
         _process_regs: &mut [usize; 8],
+        _process_flash: *const u8,
     ) -> *const usize {
         unimplemented!()
     }
@@ -562,7 +563,12 @@ impl cortexm::CortexMVariant for CortexM0 {
                 in("r1") process_regs,
                 out("r2") _,
                 out("r3") _,
-                out("r4") _,
+                // SCRATCH [ctx-switch-borrow]: the pointer to the process's
+                // flash enters the assembly here. The template does not use it
+                // (r4 is loaded from the process's saved registers next); it
+                // is an operand so that what the process reads and executes
+                // while this block runs is reachable from an input.
+                inout("r4") process_flash => _,
                 out("r5") _,
                 out("r8") _,
                 out("r10") _,

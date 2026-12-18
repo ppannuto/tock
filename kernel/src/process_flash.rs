@@ -233,6 +233,102 @@ impl<M: Borrowable> FlashToken<M> {
     }
 }
 
+impl<M: Borrowable> FlashToken<M> {
+    /// SCRATCH [allow-ro-enter]: Lend the token's range to `f` as a
+    /// read-only process slice (cells), without going through a `&[u8]`.
+    ///
+    /// The pointer comes straight from the token's root, which for a claimed
+    /// region is a pointer to `UnsafeCell`s, so creating cell references
+    /// from it is fine under Stacked Borrows too.
+    pub(crate) fn with_process_slice<R>(
+        &self,
+        f: impl FnOnce(&crate::processbuffer::ReadableProcessSlice) -> R,
+    ) -> R {
+        // SAFETY: As for `with_bytes`: the range is initialized, in bounds
+        // of the claimed region the root pointer has provenance for, and
+        // nothing writes it while `self` is borrowed (a `ReadableProcessSlice`
+        // offers no way to write). Other shared borrows of the same bytes
+        // (`with_bytes`) may coexist with it. A zero length is handled by
+        // the callee.
+        f(unsafe {
+            crate::processbuffer::raw_processbuf_to_roprocessslice(self.as_ptr(), self.len)
+        })
+    }
+}
+
+/// SCRATCH [ctx-switch-borrow]: Lend the ranges of two adjacent tokens of
+/// the same claimed region to `f` as ONE slice, `a`'s range first.
+///
+/// Returns `None`, without calling `f`, if `b` does not start where `a`
+/// ends or the tokens are from different regions.
+pub(crate) fn with_joined_bytes<A: Borrowable, B: Borrowable, R>(
+    a: &FlashToken<A>,
+    b: &FlashToken<B>,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    if a.root != b.root || a.start + a.len != b.start {
+        return None;
+    }
+    // SAFETY: As for `with_bytes`, for both tokens at once: the two ranges
+    // are adjacent parts of one claimed region, `a.as_ptr()` has provenance
+    // for the whole region, and both tokens are borrowed (and borrowable)
+    // for as long as the slice lives, so nothing writes either range.
+    Some(f(unsafe {
+        core::slice::from_raw_parts(a.as_ptr(), a.len + b.len)
+    }))
+}
+
+/// SCRATCH [ctx-switch-borrow] [allow-ro-enter]: Where an owner keeps a
+/// token that others may take away and bring back.
+///
+/// Unlike `MapCell`, lending is shared and nests (`with` inside `with`), and
+/// `take`/`put` fail, instead of panicking, while the token is lent.
+pub(crate) struct FlashTokenCell<M> {
+    token: core::cell::RefCell<Option<FlashToken<M>>>,
+}
+
+pub(crate) type ReadOnlyFlashTokenCell = FlashTokenCell<ReadOnly>;
+pub(crate) type ProgrammableFlashTokenCell = FlashTokenCell<Programmable>;
+
+impl<M> FlashTokenCell<M> {
+    pub(crate) fn new(token: FlashToken<M>) -> Self {
+        Self {
+            token: core::cell::RefCell::new(Some(token)),
+        }
+    }
+
+    /// Whether the token is here (lent or not).
+    pub(crate) fn is_some(&self) -> bool {
+        // A mutable borrow never outlives `take`/`put`, so this cannot fail.
+        self.token.try_borrow().is_ok_and(|slot| slot.is_some())
+    }
+
+    /// Take the token away. Fails if it is not here, or is lent right now.
+    pub(crate) fn take(&self) -> Option<FlashToken<M>> {
+        self.token.try_borrow_mut().ok()?.take()
+    }
+
+    /// Bring a token back. Fails if there already is one.
+    pub(crate) fn put(&self, token: FlashToken<M>) -> Result<(), FlashToken<M>> {
+        match self.token.try_borrow_mut() {
+            Ok(mut slot) if slot.is_none() => {
+                *slot = Some(token);
+                Ok(())
+            }
+            _ => Err(token),
+        }
+    }
+
+    /// Lend the token to `f`, or `None` if it is away. The token cannot be
+    /// taken until `f` returns.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(Option<&FlashToken<M>>) -> R) -> R {
+        match self.token.try_borrow() {
+            Ok(slot) => f(slot.as_ref()),
+            Err(_) => f(None),
+        }
+    }
+}
+
 impl FlashToken<ReadOnly> {
     /// Create a token for all of a claimed region of flash.
     ///
