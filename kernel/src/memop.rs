@@ -97,6 +97,13 @@ pub(crate) fn memop(process: &dyn Process, op_type: usize, r1: usize) -> Syscall
             SyscallReturn::SuccessPtr(cap_ptr)
         }
 
+        // SCRATCH [ctx-switch-borrow]: ops 4, 5, 8 and 9 return flash
+        // addresses to the process. The kernel never dereferences them, so
+        // they are built without provenance instead of with an
+        // int-to-pointer cast. A target where `CapabilityPtr` is a real
+        // capability would need a pointer derived from the process's flash
+        // token here (a `Process` method; `get_addresses()` only has
+        // integers).
         // Op Type 4: Process flash start
         4 => {
             let addresses = process.get_addresses();
@@ -108,7 +115,7 @@ pub(crate) fn memop(process: &dyn Process, op_type: usize, r1: usize) -> Syscall
             // from its entire flash region.
             let cap_ptr = unsafe {
                 CapabilityPtr::new_with_authority(
-                    addresses.flash_start as *const _,
+                    core::ptr::without_provenance(addresses.flash_start),
                     addresses.flash_start,
                     addresses.flash_end - addresses.flash_start,
                     CapabilityPtrPermissions::Execute,
@@ -129,7 +136,7 @@ pub(crate) fn memop(process: &dyn Process, op_type: usize, r1: usize) -> Syscall
             // from its entire flash region.
             let cap_ptr = unsafe {
                 CapabilityPtr::new_with_authority(
-                    addresses.flash_end as *const _,
+                    core::ptr::without_provenance(addresses.flash_end),
                     addresses.flash_start,
                     addresses.flash_end - addresses.flash_start,
                     CapabilityPtrPermissions::Execute,
@@ -158,7 +165,7 @@ pub(crate) fn memop(process: &dyn Process, op_type: usize, r1: usize) -> Syscall
                 // this pointer.
                 let cap_ptr = unsafe {
                     CapabilityPtr::new_with_authority(
-                        (flash_start + offset) as *const _,
+                        core::ptr::without_provenance(flash_start + offset),
                         flash_start + offset,
                         size,
                         CapabilityPtrPermissions::ReadWrite,
@@ -184,7 +191,7 @@ pub(crate) fn memop(process: &dyn Process, op_type: usize, r1: usize) -> Syscall
                 // this pointer.
                 let cap_ptr = unsafe {
                     CapabilityPtr::new_with_authority(
-                        (flash_start + offset + size) as *const _,
+                        core::ptr::without_provenance(flash_start + offset + size),
                         flash_start + offset,
                         size,
                         CapabilityPtrPermissions::ReadWrite,

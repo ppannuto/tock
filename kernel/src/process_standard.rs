@@ -937,17 +937,7 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
         if addr < self.flash_non_protected_start_addr || end > self.flash_end_addr {
             return FlashBufferLend::Away;
         }
-        let offset = addr - self.flash_non_protected_start_addr;
-        self.flash_app.with(|token| match token {
-            None => FlashBufferLend::Away,
-            Some(token) => token.with_process_slice(|flash| match flash.get(offset..offset + len) {
-                Some(buffer) => {
-                    f(buffer);
-                    FlashBufferLend::Lent
-                }
-                None => FlashBufferLend::Away,
-            }),
-        })
+        crate::process_flash::lend_flash_buffer(&self.flash_app, addr, len, f)
     }
 
     fn get_restart_count(&self) -> usize {

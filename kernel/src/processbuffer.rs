@@ -447,53 +447,79 @@ unsafe impl ReadableProcessBuffer for ReadOnlyProcessBuffer {
             Some(pid) => pid
                 .kernel
                 .process_map_or(Err(process::Error::NoSuchApp), pid, |process| {
-                    // The closure crosses `dyn Process` as a `dyn FnMut`, so
-                    // the `FnOnce` and its result travel in `Option`s.
-                    let mut fun = Some(fun);
-                    let mut ret = None;
-                    let lend = if self.len == 0 {
-                        // Any pointer is allowed for an empty buffer.
-                        process::FlashBufferLend::NotFlash
-                    } else {
-                        process.with_flash_buffer(self.ptr.addr(), self.len, &mut |slice| {
-                            if let Some(fun) = fun.take() {
-                                ret = Some(fun(slice));
-                            }
-                        })
-                    };
-                    match lend {
-                        process::FlashBufferLend::Lent => ret.ok_or(process::Error::KernelError),
-                        process::FlashBufferLend::Away => Err(process::Error::AlreadyInUse),
-                        process::FlashBufferLend::NotFlash => {
-                            let fun = fun.take().ok_or(process::Error::KernelError)?;
-                            // SAFETY: `kernel.process_map_or()` validates that
-                            // the process still exists and its memory is still
-                            // valid. In particular, `Process` tracks the "high water
-                            // mark" of memory that the process has `allow`ed to the
-                            // kernel. Because `Process` does not feature an API to
-                            // move the "high water mark" down again, which would be
-                            // called once a `ProcessBuffer` has been passed back into
-                            // the kernel, a given `Process` implementation must assume
-                            // that the memory described by a once-allowed
-                            // `ProcessBuffer` is still in use, and thus will not
-                            // permit the process to free any memory after it has
-                            // been `allow`ed to the kernel once. This guarantees
-                            // that the buffer is safe to convert into a slice
-                            // here. For more information, refer to the
-                            // comment and subsequent discussion on tock/tock#2632:
-                            // https://github.com/tock/tock/pull/2632#issuecomment-869974365
-                            //
-                            // SCRATCH: this is process RAM (or a process
-                            // implementation without flash tokens). `self.ptr`
-                            // came from a syscall register; the same
-                            // int-to-pointer question exists for RAM and is
-                            // not addressed here.
-                            Ok(fun(unsafe {
-                                raw_processbuf_to_roprocessslice(self.ptr, self.len)
-                            }))
-                        }
+                    // SAFETY: `kernel.process_map_or()` validates that
+                    // the process still exists and its memory is still
+                    // valid. In particular, `Process` tracks the "high water
+                    // mark" of memory that the process has `allow`ed to the
+                    // kernel. Because `Process` does not feature an API to
+                    // move the "high water mark" down again, which would be
+                    // called once a `ProcessBuffer` has been passed back into
+                    // the kernel, a given `Process` implementation must assume
+                    // that the memory described by a once-allowed
+                    // `ProcessBuffer` is still in use, and thus will not
+                    // permit the process to free any memory after it has
+                    // been `allow`ed to the kernel once. This guarantees
+                    // that the buffer is safe to convert into a slice
+                    // here. For more information, refer to the
+                    // comment and subsequent discussion on tock/tock#2632:
+                    // https://github.com/tock/tock/pull/2632#issuecomment-869974365
+                    unsafe {
+                        enter_readonly(
+                            self.ptr,
+                            self.len,
+                            |f| process.with_flash_buffer(self.ptr.addr(), self.len, f),
+                            fun,
+                        )
                     }
                 }),
+        }
+    }
+}
+
+/// SCRATCH [allow-ro-enter]: The body of [`ReadOnlyProcessBuffer::enter`],
+/// once the process is known to exist. `lend` is
+/// [`Process::with_flash_buffer`](process::Process::with_flash_buffer) for
+/// the buffer's range.
+///
+/// # Safety
+///
+/// If `lend` answers `NotFlash`, `ptr` and `len` must meet the requirements
+/// of `raw_processbuf_to_roprocessslice`.
+pub(crate) unsafe fn enter_readonly<F, R>(
+    ptr: *const u8,
+    len: usize,
+    lend: impl FnOnce(&mut dyn FnMut(&ReadableProcessSlice)) -> process::FlashBufferLend,
+    fun: F,
+) -> Result<R, process::Error>
+where
+    F: FnOnce(&ReadableProcessSlice) -> R,
+{
+    // The closure crosses `dyn Process` as a `dyn FnMut`, so the `FnOnce`
+    // and its result travel in `Option`s.
+    let mut fun = Some(fun);
+    let mut ret = None;
+    let lend = if len == 0 {
+        // Any pointer is allowed for an empty buffer.
+        process::FlashBufferLend::NotFlash
+    } else {
+        lend(&mut |slice| {
+            if let Some(fun) = fun.take() {
+                ret = Some(fun(slice));
+            }
+        })
+    };
+    match lend {
+        process::FlashBufferLend::Lent => ret.ok_or(process::Error::KernelError),
+        process::FlashBufferLend::Away => Err(process::Error::AlreadyInUse),
+        process::FlashBufferLend::NotFlash => {
+            let fun = fun.take().ok_or(process::Error::KernelError)?;
+            // SAFETY: Forwarded to the caller.
+            //
+            // SCRATCH: this is process RAM (or a process implementation
+            // without flash tokens). `ptr` came from a syscall register; the
+            // same int-to-pointer question exists for RAM and is not
+            // addressed here.
+            Ok(fun(unsafe { raw_processbuf_to_roprocessslice(ptr, len) }))
         }
     }
 }

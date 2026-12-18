@@ -329,6 +329,33 @@ impl<M> FlashTokenCell<M> {
     }
 }
 
+/// SCRATCH [allow-ro-enter]: Lend `[addr, addr + len)` to `f` as a
+/// read-only process slice, through the token in `cell`. `Away` if the
+/// token is not there, or does not cover the range.
+pub(crate) fn lend_flash_buffer(
+    cell: &ProgrammableFlashTokenCell,
+    addr: usize,
+    len: usize,
+    f: &mut dyn FnMut(&crate::processbuffer::ReadableProcessSlice),
+) -> crate::process::FlashBufferLend {
+    use crate::process::FlashBufferLend;
+    cell.with(|token| {
+        let Some(token) = token else {
+            return FlashBufferLend::Away;
+        };
+        let range = addr
+            .checked_sub(token.addr())
+            .and_then(|offset| Some(offset..offset.checked_add(len)?));
+        token.with_process_slice(|flash| match range.and_then(|r| flash.get(r)) {
+            Some(buffer) => {
+                f(buffer);
+                FlashBufferLend::Lent
+            }
+            None => FlashBufferLend::Away,
+        })
+    })
+}
+
 impl FlashToken<ReadOnly> {
     /// Create a token for all of a claimed region of flash.
     ///
@@ -831,6 +858,165 @@ mod miri_tests {
         assert_eq!(releases.load(Ordering::Relaxed), 1);
         assert_eq!(acquires.load(Ordering::Relaxed), 1);
         token
+    }
+
+    #[test]
+    fn token_cell_lends_shared_and_refuses_take_while_lent() {
+        let (header, app) = new_region!().split_at(3).ok().unwrap();
+        let cell = ProgrammableFlashTokenCell::new(app.into_programmable_internal());
+        assert!(cell.is_some());
+
+        // Lending nests; the token cannot be taken or replaced meanwhile.
+        cell.with(|outer| {
+            let outer = outer.unwrap();
+            cell.with(|inner| {
+                let inner = inner.unwrap();
+                outer.with_bytes(|a| inner.with_bytes(|b| assert_eq!(a, b)));
+            });
+            assert!(cell.is_some());
+            assert!(cell.take().is_none());
+        });
+
+        // Away: `with` says so, and only the first `put` is accepted.
+        let token = cell.take().unwrap();
+        assert!(!cell.is_some());
+        cell.with(|t| assert!(t.is_none()));
+        assert!(cell.take().is_none());
+        assert!(cell.put(token).is_ok());
+        assert!(cell.put(header.into_programmable_internal()).is_err());
+        cell.with(|t| t.unwrap().with_bytes(|b| assert_eq!(b, [3, 4, 5, 6, 7])));
+    }
+
+    #[test]
+    fn joined_bytes_cover_both_tokens() {
+        let (header, rest) = new_region!().split_at(2).ok().unwrap();
+        let (app, tail) = rest.split_at(4).ok().unwrap();
+        let app = app.into_programmable_internal();
+
+        // What the context switch does: both tokens borrowed, one slice.
+        let ptr = with_joined_bytes(&header, &app, |flash| {
+            assert_eq!(flash, [0, 1, 2, 3, 4, 5]);
+            // An address inside the slice (a saved PC, say) is read through
+            // the slice, as the Cortex-M syscall decode does.
+            let pc = flash.as_ptr().addr() + 4;
+            assert_eq!(flash.get(pc - flash.as_ptr().addr()), Some(&4));
+            flash.as_ptr()
+        })
+        .unwrap();
+        assert_eq!(ptr.addr(), header.addr());
+
+        // Not adjacent, or in the wrong order: refused, closure not run.
+        assert!(with_joined_bytes(&header, &tail, |_| ()).is_none());
+        assert!(with_joined_bytes(&app, &header, |_| ()).is_none());
+        assert!(with_joined_bytes(&header, &new_region!(), |_| ()).is_none());
+
+        // The switch borrows through the process's cells, so a writer cannot
+        // take the programmable section while the process "runs".
+        let cell = ProgrammableFlashTokenCell::new(app);
+        cell.with(|app| {
+            with_joined_bytes(&header, app.unwrap(), |flash| {
+                assert!(cell.take().is_none());
+                assert_eq!(flash.len(), 6);
+            })
+        });
+        assert!(cell.take().is_some());
+    }
+
+    #[test]
+    fn process_slice_from_cells() {
+        // The read-only process slice (cells) is made from the token's root
+        // pointer, not from a `&[u8]`; it may coexist with `&[u8]` borrows of
+        // the same bytes. This is what fails under Stacked Borrows when done
+        // through `From<&[u8]> for &ReadableProcessSlice`.
+        let token = new_region!();
+        token.with_bytes(|bytes| {
+            token.with_process_slice(|cells| {
+                assert_eq!(cells.len(), LEN);
+                assert_eq!(cells[5].get(), 5);
+                assert_eq!(bytes[5], 5);
+                let mut copy = [0; 3];
+                cells[2..5].copy_to_slice(&mut copy);
+                assert_eq!(copy, [2, 3, 4]);
+            });
+            assert_eq!(bytes[7], 7);
+        });
+        let (_, empty) = token.split_at(LEN).ok().unwrap();
+        empty.with_process_slice(|cells| assert_eq!(cells.len(), 0));
+    }
+
+    #[test]
+    fn read_only_allow_buffer_in_flash() {
+        use crate::process::{Error, FlashBufferLend};
+        use crate::processbuffer::enter_readonly;
+
+        let (_header, app) = new_region!().split_at(2).ok().unwrap();
+        let app = app.into_programmable_internal();
+        let base = app.addr();
+        let cell = ProgrammableFlashTokenCell::new(app);
+
+        // A buffer as the allow syscall leaves it: an address without
+        // provenance, plus a length. `enter` asks the process, which lends
+        // through its token.
+        let buffer = core::ptr::without_provenance::<u8>(base + 1);
+        let enter = |len: usize| {
+            // SAFETY: The buffer is in flash, or empty, so the pointer is
+            // never dereferenced.
+            unsafe {
+                enter_readonly(
+                    buffer,
+                    len,
+                    |f| lend_flash_buffer(&cell, buffer.addr(), len, f),
+                    |slice| {
+                        let mut sum = 0;
+                        for b in slice.iter() {
+                            sum += b.get() as usize;
+                        }
+                        (slice.len(), sum)
+                    },
+                )
+            }
+        };
+        assert_eq!(enter(3).ok(), Some((3, 3 + 4 + 5)));
+        assert_eq!(enter(0).ok(), Some((0, 0)));
+        // Past the end of the section.
+        assert!(matches!(enter(LEN), Err(Error::AlreadyInUse)));
+
+        // Two buffers of one process entered at once (nested lend).
+        let nested = cell.with(|_| enter(2));
+        assert_eq!(nested.ok(), Some((2, 3 + 4)));
+
+        // With a writer: `enter` fails, and works again afterwards.
+        let token = cell.take().unwrap();
+        assert!(matches!(enter(3), Err(Error::AlreadyInUse)));
+        assert_eq!(enter(0).ok(), Some((0, 0)));
+        let token = write(token, 1, 0xAA);
+        assert!(cell.put(token).is_ok());
+        assert_eq!(enter(3).ok(), Some((3, 0xAA + 4 + 5)));
+
+        // A writer cannot take the section from inside `enter`.
+        // SAFETY: As above.
+        let taken = unsafe {
+            enter_readonly(
+                buffer,
+                3,
+                |f| lend_flash_buffer(&cell, buffer.addr(), 3, f),
+                |_| cell.take().is_some(),
+            )
+        };
+        assert_eq!(taken.ok(), Some(false));
+
+        // Not flash: the process says so and the pointer path is used.
+        let ram = [const { UnsafeCell::new(7u8) }; 4];
+        // SAFETY: `ram` is valid, made of cells, and outlives the call.
+        let r = unsafe {
+            enter_readonly(
+                ram.as_ptr().cast::<u8>(),
+                4,
+                |_| FlashBufferLend::NotFlash,
+                |slice| slice[3].get(),
+            )
+        };
+        assert_eq!(r.ok(), Some(7));
     }
 
     #[test]
