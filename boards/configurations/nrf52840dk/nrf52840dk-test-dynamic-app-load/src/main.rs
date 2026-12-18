@@ -500,11 +500,11 @@ pub unsafe fn main() {
     }
     .unwrap();
     // SAFETY: Flash always holds initialized data, and this is the only token
-    // created from these cells. Nothing else accesses them, apart from dynamic
-    // binary storage, which writes this flash by address. Nothing yet prevents
-    // a write while the kernel borrows the same flash.
-    // TODO(strict-prov): [flash-hil] Have dynamic binary storage write through
-    // a token.
+    // created from these cells. Dynamic binary storage has the
+    // NVMC write this flash only through tokens derived from this one
+    // [flash-hil]. The NVMC's by-page interface (`hil::flash`) can still
+    // address any page by number; nothing on this board uses it for app
+    // flash.
     let app_flash = unsafe { kernel::process_flash::ReadOnlyFlashToken::new(app_flash_cells) };
     let app_memory = core::slice::from_raw_parts_mut(
         core::ptr::addr_of_mut!(_sappmem),
@@ -537,6 +537,12 @@ pub unsafe fn main() {
     //--------------------------------------------------------------------------
 
     // Create the dynamic binary flasher.
+    // The token write path of the NVMC needs a page of RAM to rewrite partial
+    // pages with.
+    base_peripherals.nvmc.set_token_page_buffer(static_init!(
+        nrf52840::nvmc::NrfPage,
+        nrf52840::nvmc::NrfPage::default()
+    ));
     let dynamic_binary_storage =
         components::dynamic_binary_storage::SequentialBinaryStorageComponent::new(
             board_kernel,

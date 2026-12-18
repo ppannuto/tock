@@ -18,9 +18,9 @@
 //! It also copies the dynamic process loading stack from
 //! `tutorials/nrf52840dk-dynamic-apps-and-policies`, letting userspace load
 //! new apps at runtime through `capsules_extra::app_loader`. Its backing
-//! store is a second [`ram_nonvolatile_storage`] instance over the same
-//! `_sapps`..`_eapps` region `app_flash` is read from -- see the "DYNAMIC
-//! PROCESS LOADING" section in `main()`.
+//! store is the `_sapps`..`_eapps` region itself, written through flash
+//! tokens by [`ram_token_flash`] -- see the "DYNAMIC PROCESS LOADING"
+//! section in `main()`.
 
 #![no_std]
 #![no_main]
@@ -40,6 +40,7 @@ pub mod io;
 mod ram_dynamic_binary_storage;
 mod ram_isolated_nonvolatile_storage;
 mod ram_nonvolatile_storage;
+mod ram_token_flash;
 
 kernel::stack_size! {0x2000}
 
@@ -70,7 +71,7 @@ type DynamicBinaryStorageDriver = kernel::dynamic_binary_storage::SequentialDyna
     'static,
     ChipHw,
     kernel::process::ProcessStandardDebugFull,
-    ram_nonvolatile_storage::RamNonvolatileStorage<'static>,
+    ram_token_flash::RamTokenFlash<'static, cortexm4::dma_fence::CortexMDmaFence>,
 >;
 type AppLoaderDriver = capsules_extra::app_loader::AppLoader<
     DynamicBinaryStorageDriver,
@@ -329,10 +330,8 @@ unsafe fn start() -> (&'static kernel::Kernel, Platform, &'static ChipHw) {
     .unwrap();
     // SAFETY: QEMU initializes all of this memory before the kernel starts,
     // and this is the only token created from these cells. Nothing else
-    // accesses them, apart from `dynamic_app_storage` below, which writes them
-    // through its own pointer.
-    // TODO(strict-prov): [flash-hil] Have `dynamic_app_storage` write through
-    // a token.
+    // accesses them: `dynamic_app_storage` below writes them only through
+    // tokens derived from this one.
     let app_flash = unsafe { kernel::process_flash::ReadOnlyFlashToken::new(app_flash_cells) };
 
     // These symbols are defined in the standard Tock linker script.
@@ -376,31 +375,20 @@ unsafe fn start() -> (&'static kernel::Kernel, Platform, &'static ChipHw) {
     //--------------------------------------------------------------------------
     //
     // Apps loaded this way land in the same `_sapps`..`_eapps` region
-    // `app_flash` above points at -- the "range of memory where apps are
+    // `app_flash` above covers -- the "range of memory where apps are
     // stored in flash" on this board (there being no real flash, that
     // range is itself just RAM `tockloader`/QEMU's `-device loader`
-    // pre-populate before boot). `loader` already holds tokens for that
-    // range, and lends it as `&[u8]`, so this second
-    // `RamNonvolatileStorage` is built with `new_at()` rather than `new()`:
-    // it writes through raw pointers instead of a `&mut [u8]`, so it never
-    // creates a live reference that would alias `loader`'s -- see
-    // `ram_nonvolatile_storage`'s module docs.
+    // pre-populate before boot). `loader` holds the tokens for all of it.
+    // To write, dynamic binary storage moves the token for the range to
+    // this driver, which writes through the token's pointer and hands the
+    // token back: the driver itself has no pointer to app flash at all.
 
-    // SAFETY: `app_flash_cells` is valid for the life of the kernel (it's
-    // the linker-defined app flash region), and its cells permit writes. The
-    // only other access to it is through the kernel's flash tokens, which only
-    // read it -- see this section's comment and
-    // `RamNonvolatileStorage::new_at()`'s safety doc. Dynamic binary storage
-    // holds the token for every range it has this driver write, so the
-    // kernel cannot borrow that flash during the write; the write itself
-    // still goes through this driver's own pointer, by address.
-    let dynamic_app_storage =
-        static_init!(ram_nonvolatile_storage::RamNonvolatileStorage, unsafe {
-            ram_nonvolatile_storage::RamNonvolatileStorage::new_at(
-                core::ptr::from_ref(app_flash_cells).cast_mut() as *mut [u8],
-                ram_nonvolatile_storage::AddressMode::Absolute,
-            )
-        });
+    // SAFETY: This board is a Cortex-M4, so this is the right fence.
+    let dma_fence = unsafe { cortexm4::dma_fence::CortexMDmaFence::new() };
+    let dynamic_app_storage = static_init!(
+        ram_token_flash::RamTokenFlash<'static, cortexm4::dma_fence::CortexMDmaFence>,
+        ram_token_flash::RamTokenFlash::new(dma_fence)
+    );
     dynamic_app_storage.register();
 
     let dynamic_binary_storage = ram_dynamic_binary_storage::RamDynamicBinaryStorageComponent::new(

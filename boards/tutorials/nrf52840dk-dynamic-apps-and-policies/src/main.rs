@@ -73,9 +73,7 @@ type IsolatedNonvolatileStorageDriver =
         },
     >;
 
-type FlashUser =
-    capsules_core::virtualizers::virtual_flash::FlashUser<'static, nrf52840::nvmc::Nvmc>;
-type NonVolatilePages = components::dynamic_binary_storage::NVPages<FlashUser>;
+type NonVolatilePages = components::dynamic_binary_storage::NVPages<nrf52840::nvmc::Nvmc>;
 
 type DynamicBinaryStorage<'a> = kernel::dynamic_binary_storage::SequentialDynamicBinaryStorage<
     'static,
@@ -313,11 +311,6 @@ pub unsafe fn main() {
             nrf52840::nvmc::Nvmc
         ));
 
-    // Create a virtual flash user for dynamic binary storage
-    let virtual_flash_dbs = components::flash::FlashUserComponent::new(mux_flash).finalize(
-        components::flash_user_component_static!(nrf52840::nvmc::Nvmc),
-    );
-
     // Create a virtual flash user for nonvolatile
     let virtual_flash_nvm = components::flash::FlashUserComponent::new(mux_flash).finalize(
         components::flash_user_component_static!(nrf52840::nvmc::Nvmc),
@@ -511,11 +504,11 @@ pub unsafe fn main() {
     }
     .unwrap();
     // SAFETY: Flash always holds initialized data, and this is the only token
-    // created from these cells. Nothing else accesses them, apart from dynamic
-    // binary storage, which writes this flash by address. Nothing yet prevents
-    // a write while the kernel borrows the same flash.
-    // TODO(strict-prov): [flash-hil] Have dynamic binary storage write through
-    // a token.
+    // created from these cells. Dynamic binary storage has the
+    // NVMC write this flash only through tokens derived from this one
+    // [flash-hil]. The NVMC's by-page interface (`hil::flash`) can still
+    // address any page by number; nothing on this board uses it for app
+    // flash.
     let app_flash = unsafe { kernel::process_flash::ReadOnlyFlashToken::new(app_flash_cells) };
     let app_memory = core::slice::from_raw_parts_mut(
         core::ptr::addr_of_mut!(_sappmem),
@@ -548,14 +541,26 @@ pub unsafe fn main() {
     //--------------------------------------------------------------------------
 
     // Create the dynamic binary flasher.
+    // SCRATCH [flash-hil]: dynamic binary storage talks to the NVMC's token
+    // write path directly, NOT through `mux_flash`: the flash virtualizer
+    // only speaks the by-page HIL. The NVMC answers BUSY if a by-page
+    // operation (the nonvolatile storage driver's) is waiting for its
+    // callback.
+    nrf52840_peripherals
+        .nrf52
+        .nvmc
+        .set_token_page_buffer(static_init!(
+            nrf52840::nvmc::NrfPage,
+            nrf52840::nvmc::NrfPage::default()
+        ));
     let dynamic_binary_storage =
         components::dynamic_binary_storage::SequentialBinaryStorageComponent::new(
             board_kernel,
-            virtual_flash_dbs,
+            &nrf52840_peripherals.nrf52.nvmc,
             loader,
         )
         .finalize(components::sequential_binary_storage_component_static!(
-            FlashUser,
+            nrf52840::nvmc::Nvmc,
             nrf52840::chip::NRF52<Nrf52840DefaultPeripherals>,
             kernel::process::ProcessStandardDebugFull,
         ));

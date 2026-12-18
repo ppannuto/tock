@@ -21,6 +21,11 @@
 //!
 //! ## Why this accesses memory through raw pointers
 //!
+//! SCRATCH [flash-hil]: the use described below is gone. The app flash
+//! region is now written by `ram_token_flash`, through flash tokens, and
+//! the absolute address mode that existed for it is removed. Only the
+//! private-buffer use (`new()`) remains.
+//!
 //! [`RamNonvolatileStorage::new_at()`] lets an instance stand in for a
 //! region that something else also holds a `&'static [u8]` over -- this
 //! board uses it that way for the app flash region (`_sapps`..`_eapps`),
@@ -49,13 +54,6 @@ pub enum AddressMode {
     /// real storage peripheral driver would also expect. Used for the
     /// per-app isolated nonvolatile storage.
     Relative,
-    /// Addresses are absolute addresses in the machine's address space (e.g.
-    /// the flash addresses app-loading protocols speak in), translated to an
-    /// offset into the backing memory by subtracting the memory's own base
-    /// address. Used for backing the app flash region, so that addresses
-    /// handed to the loader (which knows nothing about this RAM stand-in)
-    /// line up with where apps actually land.
-    Absolute,
 }
 
 /// The operation that is being deferred until the next tick of the kernel
@@ -117,7 +115,6 @@ impl RamNonvolatileStorage<'_> {
     fn offset_of(&self, address: usize) -> Option<usize> {
         match self.address_mode {
             AddressMode::Relative => Some(address),
-            AddressMode::Absolute => address.checked_sub(self.memory.cast::<u8>() as usize),
         }
     }
 }

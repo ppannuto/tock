@@ -85,7 +85,9 @@ type TemperatureDriver =
 type RngDriver = components::rng::RngComponentType<nrf52833::trng::Trng<'static>>;
 type Ieee802154RawDriver =
     components::ieee802154::Ieee802154RawComponentType<nrf52833::ieee802154_radio::Radio<'static>>;
-type NonVolatilePages = components::dynamic_binary_storage::NVPages<nrf52833::nvmc::Nvmc>;
+type NonVolatilePages = components::dynamic_binary_storage::NVPages<
+    capsules_core::virtualizers::virtual_token_flash::TokenFlashUser<'static, 2>,
+>;
 type DynamicBinaryStorage<'a> = kernel::dynamic_binary_storage::SequentialDynamicBinaryStorage<
     'static,
     'static,
@@ -663,6 +665,39 @@ unsafe fn start() -> (
         512
     ));
 
+    // SCRATCH [flash-hil] [appflash-take]: the token write path of the NVMC,
+    // shared by the app flash driver and dynamic binary storage. From here
+    // on the app flash driver takes each process's programmable flash token
+    // for a write, and no longer writes through `virtual_app_flash`.
+    base_peripherals.nvmc.set_token_page_buffer(static_init!(
+        nrf52833::nvmc::NrfPage,
+        nrf52833::nvmc::NrfPage::default()
+    ));
+    let mux_token_flash = static_init!(
+        capsules_core::virtualizers::virtual_token_flash::MuxTokenFlash<'static, 2>,
+        capsules_core::virtualizers::virtual_token_flash::MuxTokenFlash::new(
+            &base_peripherals.nvmc
+        )
+    );
+    kernel::hil::token_flash::TokenFlash::set_token_client(
+        &base_peripherals.nvmc,
+        mux_token_flash,
+    );
+    let token_flash_app = static_init!(
+        capsules_core::virtualizers::virtual_token_flash::TokenFlashUser<'static, 2>,
+        capsules_core::virtualizers::virtual_token_flash::TokenFlashUser::new(mux_token_flash, 0)
+    );
+    let token_flash_dbs = static_init!(
+        capsules_core::virtualizers::virtual_token_flash::TokenFlashUser<'static, 2>,
+        capsules_core::virtualizers::virtual_token_flash::TokenFlashUser::new(mux_token_flash, 1)
+    );
+    struct AppFlashTakeCapability;
+    // SAFETY: The app flash driver is trusted to take a process's flash
+    // token only for a write that process asked for, and to give it back.
+    unsafe impl capabilities::ProcessFlashTakeCapability for AppFlashTakeCapability {}
+    app_flash.set_token_flash(token_flash_app, &AppFlashTakeCapability);
+    kernel::hil::token_flash::TokenFlash::set_token_client(token_flash_app, app_flash);
+
     //--------------------------------------------------------------------------
     // WIRELESS
     //--------------------------------------------------------------------------
@@ -848,12 +883,11 @@ unsafe fn start() -> (
     }
     .unwrap();
     // SAFETY: Flash always holds initialized data, and this is the only token
-    // created from these cells. Nothing else accesses them, apart from dynamic
-    // binary storage and the app flash driver, which write this flash by
-    // address. Nothing yet prevents a write while the kernel borrows the same
+    // created from these cells. Dynamic binary storage, the app flash driver and the
+    // NVMC write this flash only through tokens derived from this one
+    // [flash-hil]. The NVMC's by-page interface (`hil::flash`) can still
+    // address any page by number; nothing on this board uses it for app
     // flash.
-    // TODO(strict-prov): [flash-hil] Have dynamic binary storage and the app
-    // flash driver write through a token.
     let app_flash_token =
         unsafe { kernel::process_flash::ReadOnlyFlashToken::new(app_flash_cells) };
     let app_memory_slice = core::slice::from_raw_parts_mut(
@@ -890,11 +924,11 @@ unsafe fn start() -> (
     let dynamic_binary_storage =
         components::dynamic_binary_storage::SequentialBinaryStorageComponent::new(
             board_kernel,
-            &base_peripherals.nvmc,
+            token_flash_dbs,
             loader,
         )
         .finalize(components::sequential_binary_storage_component_static!(
-            nrf52833::nvmc::Nvmc,
+            capsules_core::virtualizers::virtual_token_flash::TokenFlashUser<'static, 2>,
             nrf52833::chip::NRF52<Nrf52833DefaultPeripherals>,
             kernel::process::ProcessStandardDebugFull,
         ));
