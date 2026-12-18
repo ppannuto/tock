@@ -462,6 +462,7 @@ impl cortexm::CortexMVariant for CortexM0 {
     unsafe fn switch_to_user(
         mut user_stack: *const usize,
         process_regs: &mut [usize; 8],
+        process_flash: *const u8,
     ) -> *const usize {
         use core::arch::asm;
         unsafe {

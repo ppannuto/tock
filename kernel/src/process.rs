@@ -504,6 +504,10 @@ pub trait Process {
     /// ## Returns
     ///
     /// `true` if the process is ready and `false` otherwise.
+    ///
+    /// SCRATCH [split-sections]: a process is not ready while any of its
+    /// flash is with a writer; implementations that own flash through
+    /// tokens must report that here.
     fn ready(&self) -> bool;
 
     /// Returns whether the process is running or not.

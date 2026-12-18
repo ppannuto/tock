@@ -314,6 +314,85 @@ what the next phase needs to know)
     - [ctx-switch-borrow] must cope with `flash_app` being absent (refuse to
       switch), since [appflash-take] really does empty the cell now.
 
+- Phase 5 ([split-sections], [ctx-switch-borrow], [allow-ro-enter]): DONE
+  for cortex-m and riscv; x86 only takes the borrow (one `TODO(scratch)` in
+  `arch/x86/src/boundary/boundary_impl.rs`).
+  NOT run: anything but compilation and Miri. In particular the context
+  switch change (new asm operand on v7m / v6m / riscv, SVC decode through the
+  flash slice on cortex-m), `ready()` gating, and the deferred restart have
+  only been compiled; the coordinator's QEMU suites are their first run. No
+  clippy, no rustfmt.
+  - [split-sections]: no new state. `ProcessStandard::ready()` is
+    `state-ready && has_all_flash()`. Every in-tree scheduler picks by
+    `ready()`, and `Kernel::do_process` already asks `ready()` at the top of
+    its loop, i.e. before every `switch_to` -- so `kernel.rs` is unchanged.
+    State, task queue and the syscall return value (already written to the
+    process's stack/registers by `handle_syscall`) are untouched while the
+    token is away; `enqueue_task` still accepts upcalls. `switch_to` itself
+    also refuses (returns `None`) if a token is missing.
+    Deferred restart: `restart_pending: Cell<bool>`; `try_restart` / `start`
+    set it instead of calling `reset()` when flash is away (process stays
+    `Terminated`), `return_flash_app` runs `reset()` when the token is back.
+  - New in `process_flash.rs`: `FlashTokenCell<M>` (a `RefCell<Option<token>>`
+    wrapper: `with(|Option<&token>|)` is shared and nests, `take`/`put` fail
+    while lent; aliases `ReadOnlyFlashTokenCell`/`ProgrammableFlashTokenCell`)
+    -- `ProcessStandard::flash_header`/`flash_app` are now these, not
+    `MapCell`s. `with_joined_bytes(&a, &b, f)` lends two adjacent tokens as
+    ONE `&[u8]`. `FlashToken::with_process_slice` lends a token's range as
+    `&ReadableProcessSlice` (cells) straight from the root pointer.
+    `lend_flash_buffer(cell, addr, len, f)`.
+  - [ctx-switch-borrow]: `UserspaceKernelBoundary::switch_to_process` has a
+    4th argument `process_flash: &[u8]` (all of the process's flash: header
+    token + programmable token joined, borrowed through both cells for the
+    whole call). `CortexMVariant::switch_to_user` has a 3rd argument
+    `process_flash: *const u8` (all 7 variant crates + v7m + m0 edited), which
+    becomes `inout("r4") process_flash => _` on the `asm!` block; riscv:
+    `inout("x11") process_flash.as_ptr() => _`. Cortex-M reads the `svc`
+    instruction with `process_flash.get(pc - 2 - base ..)` (safe) instead of
+    `ptr::read((yield_pc as *const u16).sub(1))`; a saved PC outside the
+    process's flash is now a `Fault`.
+    `memop` ops 4/5/8/9 build their flash `CapabilityPtr`s with
+    `ptr::without_provenance` instead of `usize as *const _`.
+  - [allow-ro-enter]: `Process::with_flash_buffer(addr, len, &mut dyn
+    FnMut(&ReadableProcessSlice)) -> FlashBufferLend {Lent, NotFlash, Away}`
+    (default `NotFlash`). `ReadOnlyProcessBuffer::enter` asks it first:
+    `Lent` -> the closure ran on bytes lent through `flash_app`; `Away` ->
+    `Err(process::Error::AlreadyInUse)`; `NotFlash` (RAM, empty buffers,
+    processes without tokens) -> the old `self.ptr` path. The shared body is
+    `processbuffer::enter_readonly` (pub(crate), testable without a kernel).
+  - Builds: the six listed boards; `make allcheck` clean. `allcheck` does NOT
+    compile target-gated asm (it missed a wrong cortex-m0 signature), so I
+    also built one board per arch variant touched: raspberry_pi_pico (m0+),
+    qemu_arm_mps2/an385 (m3), teensy40 (m7), raspberry_pi_pico_2 (m33),
+    qemu_i486_q35 (x86), opentitan/earlgrey-cw310 and esp32-c3-devkitM-1
+    (riscv). Nothing known broken.
+  - Miri: 30 tests pass under Stacked and Tree Borrows (4 new in
+    `process_flash::miri_tests`: `token_cell_lends_shared_and_refuses_take_
+    while_lent`, `joined_bytes_cover_both_tokens`, `process_slice_from_cells`,
+    `read_only_allow_buffer_in_flash` = lend through the token, nested enter,
+    `AlreadyInUse` while a writer has the token and again fine after, `take`
+    refused inside `enter`, RAM fallback). They exercise `enter_readonly` +
+    `lend_flash_buffer`, NOT `ReadOnlyProcessBuffer::enter` itself (needs a
+    `Kernel` and a `dyn Process`; no mock exists).
+  - Size (`.text`, `llvm-size -A`): an386 apploader 79252 -> 80804 (+1552):
+    about +816 for the `enter` lend (it is generic and inlined into every
+    capsule call site), +44 for the bounds-checked SVC decode, the rest
+    (~690) is token cells, the switch borrow, `ready()`, deferred restart and
+    `with_flash_buffer`. nrf52840dk-dynamic-apps-and-policies 172112 ->
+    175276 (+3164; more `enter` call sites). RAM: +1 byte per process
+    (`restart_pending`), cells same size as before. The `size` tool's `text`
+    for an386 jumped 77868 -> 81964 only because `.storage` padding crossed
+    a page.
+  - Per-switch cost: two `RefCell` borrow/release pairs, one adjacency check,
+    one register load. Per syscall (cortex-m): one subtraction + bounds check
+    for the SVC decode. Per `ready()`: two flag loads. Per read-only `enter`,
+    RAM buffers included: one `dyn Process` call + two compares.
+  - For phase 6: tokens from `from_static_slice` (every board still on
+    synchronous `load_processes`, e.g. imix) lend flash-backed read-only
+    buffers as cells too; under Stacked Borrows that is the same retag
+    failure as master's `test_transmute_from_immutable_slice` (checked with
+    a throwaway test: SB fails, TB passes). It goes away with the hatch.
+
 ## Decisions
 
 (append: `- [phase N] decision -- why`)
@@ -449,6 +528,53 @@ what the next phase needs to know)
   call `set_token_flash` (imix, plain microbit_v2: their flash drivers have
   no token path). Converting them is phase 6 material.
 
+- [phase 5] [split-sections]: "not ready", not a new `State`. `ready()` is
+  the one question both the schedulers and the `do_process` loop already
+  ask, so the whole feature is one `&& has_all_flash()`. A new
+  `State::FlashAway(prev)` (like `Stopped(prev)`) would need every `match` on
+  `State` in kernel, capsules and the process console to grow an arm, and a
+  restore step on return.
+- [phase 5] `StoppedExecutingReason::NoWorkLeft` is what the scheduler is
+  told when a process stops because its flash left mid-timeslice. No new
+  reason; no in-tree scheduler would act differently.
+- [phase 5] Deferred restart is a flag on the process, consumed in
+  `return_flash_app`. Only for `Terminated` processes that asked to
+  (re)start; an explicit `terminate` while the token is away stays
+  terminated.
+- [phase 5] Token cells are `RefCell<Option<token>>` behind a 4-method
+  wrapper with only `try_borrow*` (no panic path): lending had to become
+  shared and nestable (two flash-backed buffers entered at once, the panic
+  path printing a process name during a switch, `enter` inside a header
+  borrow), and "take while lent" had to be an error, not a debug-assert
+  panic / silent `None` as with `MapCell`.
+- [phase 5] The context switch gets ONE `&[u8]` over all of the process's
+  flash (`with_joined_bytes`), not two slices or two pointers: one argument
+  through the trait, one register in the asm, and the arch can index it by
+  `pc - base`. Two nested `with_bytes` would also have worked but hands the
+  arch two ranges to search.
+- [phase 5] The pointer enters the asm as an explicit-register operand the
+  template never reads (`inout("r4") ptr => _`), reusing a register that was
+  already a clobber and is overwritten by the first instruction that loads
+  process registers: no template change, at most one register load.
+- [phase 5] `&[u8]` (not `*const u8` + len, not a new `ProcessFlash<'_>`
+  type) crosses the `UserspaceKernelBoundary` trait. It lets Cortex-M decode
+  the SVC with safe slice indexing. Cost: see Design questions ("the slice
+  is a promise to LLVM").
+- [phase 5] Cortex-M: a saved PC outside the process's flash is a fault.
+  Upstream reads `*(pc - 2)` wherever it points. With an MPU the process
+  cannot execute from RAM anyway; without one (or for a process that copies
+  code to RAM) this is a behavior change.
+- [phase 5] [allow-ro-enter]: the buffer keeps `(ptr, len, pid)`; `enter`
+  asks the process on every call and the process classifies by address.
+  Rejected: tagging the buffer "in flash" at allow time (no spare field
+  without growing every `ReadOnlyProcessBuffer`; would save the dyn call for
+  RAM buffers -- probably what a real design wants, see sizes).
+- [phase 5] A read-only buffer that touches the process's flash but is not
+  entirely inside the programmable section is answered `Away` (refused),
+  never `NotFlash`, so the raw-pointer path can never be used on flash.
+- [phase 5] x86: signature only. The naked `switch_to_user` would take a
+  third cdecl argument it ignores; not worth it for scratch.
+
 ## Gotchas
 
 (append: implementation surprises, things the roadmap did not anticipate)
@@ -556,6 +682,38 @@ what the next phase needs to know)
 - [phase 4] `write_token_done` carries a `Result`, the old
   `NonvolatileStorageClient::write_done` did not; the dynamic storage state
   machine has no failure transition for it, so the error is only printed.
+
+- [phase 5] `make allcheck` is a host `cargo check`; everything behind
+  `cfg(all(target_arch = "arm", target_os = "none"))` / `riscv_bare_metal`
+  is skipped. A trait signature change in `CortexMVariant` passed allcheck
+  with cortex-m0 broken. Changing `switch_to_user` touches 9 arch crates,
+  each with a real and a mock copy.
+- [phase 5] `MapCell::is_some()` is true while borrowed, `take()` inside a
+  `map` is a debug-assert panic and a silent `None` in release, and a second
+  `map` (nested lend) is the same. Fine for `stored_state`; wrong for
+  anything lent to capsule closures.
+- [phase 5] `CapabilityPtr::from(usize)` is already `null().with_addr(x)`:
+  every pointer that comes out of a syscall register has NO provenance
+  today. So upstream's `ReadOnlyProcessBuffer::enter` (and every RAM process
+  buffer, and `state.psp as *const usize` in the cortex-m boundary)
+  dereferences provenance-free or int-cast pointers. Flash-backed read-only
+  buffers are now the only process-memory access in the kernel that does
+  not.
+- [phase 5] `memop` had four `usize as *const _` casts producing flash
+  pointers that only ever go back to userspace in a register.
+- [phase 5] Explicit-register asm operands need not appear in the template,
+  named ones must; and an `inout(reg) x => _` on a register that was
+  previously `out(reg) _` is free.
+- [phase 5] The `?` inside the nested `with` closures means "token away ->
+  `switch_to` returns `None`", and `do_process` turns `None` into
+  `set_fault_state()`. Only the `ready()` check in front keeps a
+  flash-less process from being faulted instead of skipped; a process
+  implementation or kernel loop that forgets it gets a spurious fault.
+- [phase 5] `take_all_flash` (process removal) had to learn that taking the
+  second token can fail (lent) after the first succeeded, and put the first
+  back.
+- [phase 5] The process console / `ProcessPrinter` show such a process as
+  `Running` or `Yielded`; nothing says "waiting for flash".
 
 ## Design questions / feedback
 
@@ -841,3 +999,132 @@ what the next phase needs to know)
   token-shaped API suggested in phase 3 was not attempted. With page
   rounding it would be more awkward, not less: the caller would hold "the
   app's token" but writes need "the app's token grown to page boundaries".
+- [phase 5] WHAT THE CONTEXT-SWITCH BORROW IS (biggest finding: it is
+  mostly a statement, and the statement has a cost).
+  Shape: `flash_header.with(|h| flash_app.with(|a| with_joined_bytes(h, a,
+  |flash: &[u8]| ukb.switch_to_process(.., flash))))`, and the arch passes
+  `flash.as_ptr()` into the non-`nomem` `asm!` block as an operand.
+  - What it gives: (1) a process is never entered unless both tokens are
+    present -- checked at the last possible moment, independent of
+    `ready()`; (2) no token can be taken while the process executes -- but
+    this is vacuous today: no kernel Rust runs inside the switch (read
+    for cortex-m v7m; riscv and x86 going by their asm comments only). Cortex-M `generic_isr` / `systick_handler` / `svc_handler` /
+    `hard_fault_handler` are asm that mask the IRQ / set a flag and return
+    to the kernel thread, i.e. `switch_to_user` returns; riscv's
+    `_start_app_trap` continues the same asm block; x86 returns through
+    `return_from_user`. The one exception is a kernel-mode fault inside
+    those stubs -> `panic!` -> process printer, which only borrows
+    (shared), so it works with the new cells. (3) the "userspace reads its
+    flash" access has a pointer with the right provenance to be explained
+    by: the asm received it.
+  - What it does not give: the MPU configuration is still built from the
+    plain addresses, nothing ties it to the slice; nothing stops a
+    by-address flash HIL from writing that flash meanwhile (phase 4
+    finding); and LLVM learns nothing useful -- flash is a linker-visible
+    region, a non-`nomem` asm block may already touch it.
+  - The cost: `&[u8]` held across the asm is a promise that those bytes do
+    not change while the process runs. Before, a write to a running
+    process's flash was a kernel-policy bug; now it is language-level UB.
+    That is the intended strengthening, but it makes the remaining
+    by-address writers (legacy `hil::flash` on app pages, boards whose
+    `AppFlash` has no token path, a debugger, a DMA peripheral pointed at
+    flash) soundness holes instead of logic bugs. If that is too strong,
+    pass `*const [u8]` (or the cells) instead of `&[u8]`: same provenance
+    story, no immutability claim -- but then the Cortex-M SVC decode needs
+    an `unsafe` read again.
+  - Is the extra argument needed at all, or is "the borrow closure wraps
+    the call" enough? For today's compilers the closure alone would do: the
+    asm blocks are not `nomem`/`readonly` (audited: v7m, v6m, riscv declare
+    no options; x86 calls an extern naked fn), so they may access any
+    memory a Rust function could. The operand matters only for the model
+    question "through which pointer?" -- without `expose_provenance` there
+    is no other answer than "one that was handed in". The roadmap should
+    say the operand is REQUIRED on every arch precisely because nothing
+    breaks without it (x86 here is the proof: it builds and will run).
+  - Two tokens, one closure: needed a helper (`with_joined_bytes`) that
+    re-checks same-root + adjacency at every switch, because the two
+    tokens' relationship is not in any type. A `ProcessFlash { header,
+    app }` pair type, created by the split in `create` and able to lend
+    "all of it" or "the app part", would make that check a construction
+    invariant and would be the natural home for take/return of the
+    programmable half.
+- [phase 5] THE PC AND `with_addr`. The PC the process resumes at is an
+  integer in the stored state (riscv/x86) or in the process's own stack
+  frame in RAM (cortex-m, written with `callback.pc.addr() | 1`). The CPU,
+  i.e. the asm block, turns it into an execution address; with the flash
+  pointer as an operand that is "`flash_ptr.with_addr(pc)` inside the asm"
+  and needs no kernel code. Where the KERNEL reads at a process-supplied
+  address (cortex-m SVC decode), having a borrowed slice is better than
+  `with_addr`: `flash.get(pc - base ..)` is safe and bounds-checked.
+  `with_addr` on a token pointer is the right bridge only where a pointer
+  must be MADE and handed on: a real capability for `CapabilityPtr` on
+  CHERI (memop flash start/end, `init_fn` -- the latter already derives
+  from the header token's pointer since phase 2), or RAM (below). Function
+  pointers from `subscribe` arrive provenance-free and the kernel only ever
+  writes their address back into the frame, so nothing to convert there.
+- [phase 5] RAM IS THE SAME PROBLEM, UNSOLVED. Everything the flash tokens
+  now cover has an exact RAM twin that still uses integer or
+  provenance-free pointers: `state.psp as *const usize` and the frame
+  reads/writes in all three boundaries, `ReadWriteProcessBuffer` and
+  RAM-backed `ReadOnlyProcessBuffer` (`self.ptr` from a register),
+  `set_syscall_return_value`, IPC buffers. The boundary already receives
+  `accessible_memory_start: *const u8` with real provenance, so
+  `accessible_memory_start.with_addr(state.psp)` is the cheap bridge there;
+  process buffers would want `Process::with_ram_buffer` symmetric to
+  `with_flash_buffer` (and then the `FlashBufferLend::NotFlash` arm
+  disappears and `enter` has no `unsafe`). The process's RAM is also
+  "borrowed by userspace" during the switch and should enter the asm the
+  same way (on cortex-m `user_stack` already does, by accident).
+- [phase 5] [split-sections] loose ends.
+  - "Delayed, not lost" holds for upcalls and syscall return values. It
+    does NOT hold for capsules reading the process's flash-backed read-only
+    buffers: `enter` returns `AlreadyInUse` and each capsule does whatever
+    it does with an `enter` error (most treat it as an empty buffer). E.g. a
+    console write of a `const` string that is mid-way through its chunks
+    when the same app's flash write is in flight gets truncated. A real
+    design needs a convention ("retry on AlreadyInUse"), or the writer must
+    not start while any read-only allow of that process points into the
+    section (the kernel cannot know: allows live in grants), or allow-ro
+    into the programmable section is refused for processes that use the
+    app flash driver.
+  - Whole-section granularity (phase 4) is what makes this visible: one
+    512-byte write hides every `const` of the app from every capsule.
+  - Removal while the token is away is still a leak (phase 4 finding);
+    `restart_pending` has no cancel; a process whose token never comes back
+    (stranded-token cases) is silently never scheduled again and still
+    shows as runnable. A watchdog-style "flash away for too long" has no
+    owner.
+  - `ready()` is a `Process` trait method, so the rule is per process
+    implementation. Out-of-tree `Process` impls get no enforcement; putting
+    the check in `do_process` instead would need a second trait method
+    (`has_all_flash`) anyway.
+- [phase 5] [allow-ro-enter] shape. `dyn Process` + generic `enter<F, R>`
+  forces the `Option<F>`/`Option<R>` dance once, in `enter_readonly`; it is
+  tolerable there but it is paid at every monomorphized call site (+~800 B
+  on an386, measured by stubbing the lend out; most of the tutorial board's
+  +3164 is presumably the same, not measured separately), plus a dyn call
+  per `enter` even for RAM buffers. Cheaper shapes: (a) classify at `allow` time and
+  store it (a tag bit / a second buffer type `FlashReadOnlyProcessBuffer`
+  inside an enum), so RAM buffers never ask; (b) make the non-generic part
+  return a `&ReadableProcessSlice` guard instead of taking a closure --
+  impossible through a token (`with_*` only), which is the same wall as the
+  digest HIL in phase 1: closures-only lending composes badly with trait
+  objects and with generic callers.
+  Also: the three-way answer (`Lent`/`NotFlash`/`Away`) exists only because
+  RAM still goes through the pointer; with a RAM twin it is a plain
+  `Result`.
+- [phase 5] Cells vs bytes. Lending flash as `&ReadableProcessSlice`
+  straight from the token's root (`with_process_slice`) works under Stacked
+  Borrows because a CLAIMED region is `[UnsafeCell<..>]`; so yes, the
+  tokens fix master's `&[u8]` -> cells problem for flash-backed buffers --
+  but only for claimed regions (not `from_static_slice`), and the generic
+  `From<&[u8]> for &ReadableProcessSlice` is untouched (still fails SB).
+  `&[u8]` (`with_bytes`) and the cell view of the same token coexist fine
+  (both tested nested) as long as nobody writes, which the token mode
+  guarantees.
+- [phase 5] Other kernel reads of process flash by address: found none left
+  in `kernel/` or `capsules/` after this phase (process printer / console
+  print addresses only; restart does not re-parse flash; IPC is RAM).
+  Still raw, outside this phase: OTBN binary loading on opentitan (phase 1
+  note), boards on `from_static_slice`, and anything a board does with
+  `_sapps` directly.
