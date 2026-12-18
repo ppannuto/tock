@@ -140,11 +140,13 @@ pub unsafe fn main() {
     )
     // The unscanned tail of app flash comes back; this board has no use
     // for it (no dynamic loading), so it is dropped.
-    .map(|_unused_flash| ())
-    .unwrap_or_else(|err| {
-        debug!("Error loading processes!");
-        debug!("{:?}", err);
-    });
+    .map_or_else(
+        |err| {
+            debug!("Error loading processes!");
+            debug!("{:?}", err);
+        },
+        |_unused_flash| (),
+    );
 
     let main_loop_capability = create_capability!(capabilities::MainLoopCapability);
     board_kernel.kernel_loop(

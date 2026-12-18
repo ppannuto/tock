@@ -274,8 +274,8 @@ impl Nvmc {
             }
 
             self.registers.config.write(Configuration::WEN::Wen);
-            for (i, word) in page.0.chunks_exact(4).enumerate() {
-                let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            for (i, word) in page.0.as_chunks::<4>().0.iter().enumerate() {
+                let word = u32::from_le_bytes(*word);
                 // A word of all ones is what the erase left there.
                 if word != 0xFFFF_FFFF {
                     writing

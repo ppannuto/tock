@@ -31,7 +31,9 @@ use kernel::platform::chip::Chip;
 use kernel::process::ProcessStandardDebug;
 use kernel::process::SequentialProcessLoaderMachine;
 
-/// SCRATCH [flash-hil]: dynamic binary storage writes through flash tokens,
+/// SCRATCH [flash-hil]: the flash driver type.
+///
+/// Dynamic binary storage writes through flash tokens,
 /// so the flash driver itself is the storage type; there is no
 /// `NonvolatileToPages` in between any more. (The name is kept so that
 /// boards' type aliases did not have to change.)

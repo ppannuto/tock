@@ -14,6 +14,156 @@ not rely on cwd (the session's cwd is a DIFFERENT worktree of the same repo).
 Base: #5431 tip `7f9003a3a` + the three #5430 commits cherry-picked (imix /
 stm32f3 / opentitan no longer overlap app flash and storage).
 
+## State of the scratch build (read this first)
+
+Written at the end of phase 6 for a reader who was not here. Everything
+below this section is the running log (handoffs per phase, decisions,
+gotchas, design questions); nothing was dropped from it.
+
+Tip of `scratch/strict-prov-flash-all` = phases 1-6 on top of `85ff79241`
+(= #5431 + #5430). Both original escape hatches are gone from the token
+path (`as_static_slice`, `alias`); one new-style hatch remains
+(`from_static_slice`, legacy boards only). No `expose_provenance`, no
+`with_exposed_provenance` anywhere in the tree.
+
+What "verified" means below:
+- QEMU = the coordinator's end-to-end suites (an386 dynamic app loader 4/4,
+  qemu_rv32_virt 6/6), last run at `f1bde9881` (end of phase 5). Phase 6
+  changes have NOT been through them.
+- Miri = kernel unit tests, 30 pass under Stacked and Tree Borrows at the
+  tip (`cargo miri test -q --manifest-path kernel/Cargo.toml --lib
+  miri_tests -- --skip processbuffer`, and with
+  `MIRIFLAGS=-Zmiri-tree-borrows`).
+- compiled = builds for the listed boards, `make allcheck`, `make clippy`
+  clean at the tip; never executed.
+- Nothing has ever run on hardware.
+
+### Per label
+
+- [root-range-tokens] -- `kernel/src/process_flash.rs`: `FlashToken<M>` =
+  root pointer + `start` + `len`, modes `ReadOnly` / `Programmable` /
+  `Writing`; `split_at`, `merge`, `split_off_front`, `merge_front`.
+  Regions come from `claim_linker_region!` + a per-arch bounds macro
+  (cortex-m, riscv, and x86 since phase 6).
+  Verified: Miri (split/merge/other-region tests); QEMU on cortex-m and
+  riscv. x86 bounds macro: compiled + disassembly only.
+- [tbf-offsets] -- `libraries/tock-tbf` `TbfHeader` has no lifetime, fields
+  are `TbfSpan {offset, len}`; accessors take the TBF bytes. Process name is
+  lent (`Process::with_process_name`, `ProcessName` Display wrapper).
+  Verified: QEMU (every process load and name print goes through it), Miri.
+- [cred-check-token] -- `AppCredentialsPolicy::check_credentials(cred,
+  credential_data: &[u8], integrity_region: ReadOnlyFlashToken)`, token
+  back in `Err` or `check_done`; `ProcessBinary::take_integrity_region` /
+  `return_integrity_region`. Capsule checkers hash through a 256 B RAM
+  chunk (`capsules/system/src/process_checker/{basic,signature}.rs`).
+  Verified: Miri (3 tests with a fake policy). QEMU: only if the suites
+  load signed/hashed apps -- the log does not record which checker, if any,
+  they exercise; ask the coordinator.
+- [two-sections] -- `ProcessStandard::{flash_header: ReadOnlyFlashTokenCell,
+  flash_app: ProgrammableFlashTokenCell}`, split at the end of the protected
+  region in `ProcessStandard::create`. Footers are in the programmable part
+  (accepted, see Decisions phase 2). Verified: QEMU, Miri (cells).
+- [flash-addrs] -- three `usize` in `ProcessStandard` (`flash_start_addr`,
+  `flash_non_protected_start_addr`, `flash_end_addr`); MPU setup, memop and
+  printing use them. Verified: QEMU.
+- [unused-flash] -- `FlashBank` (`process_flash.rs`: `pool_insert` with
+  coalescing, `pool_take`), owned by `SequentialProcessLoaderMachine`,
+  `NUM_PROCS + 3` slots allocated by
+  `process_loader_sequential_component_static!`. Every non-process range
+  found at boot, every `create`/check failure and every unloaded process
+  ends there; `find_space_in_unused_range` walks TBF objects inside pool
+  ranges. Synchronous `load_processes*` has NO pool: tail returned to the
+  board, the rest dropped. Verified: Miri (4 pool + 2 placement tests);
+  QEMU an386 for install/load. Unload / uninstall: compiled only.
+- [into-programmable] -- `FlashToken::into_programmable(self, &dyn
+  FlashPoolCapability)`; same capability for `FlashBank::new`, the loader
+  constructor and `Process::release_flash`. Verified: compiled (the kernel
+  itself uses the `pub(crate)` internal variant, which QEMU exercises).
+- [send-to-writer] -- `ProgrammableFlashToken::start_write(fence) ->
+  WritingFlashToken`, `unsafe finish_write(fence)`; bounds-checked
+  `write_volatile_bytes/word`, `read_volatile_bytes`. Called by the DRIVER.
+  Verified: Miri (round trip pool -> holder -> driver -> pool), QEMU an386.
+- [flash-hil] -- `kernel::hil::token_flash::{TokenFlash, TokenFlashClient}`
+  (`write_token(token, offset, buffer, len)`, `write_token_done`,
+  `write_granularity`). Drivers: `chips/nrf52/src/nvmc.rs` (page rewrite),
+  board-local `.../qemu_arm_mps2_an386-test-apploader/src/
+  ram_token_flash.rs`; `capsules/core/src/virtualizers/
+  virtual_token_flash.rs`. `SequentialDynamicBinaryStorage` is generic over
+  `TokenFlash`. Verified: QEMU an386 (RAM driver, granularity 1). The NVMC
+  path, the mux and the page grow/trim logic: compiled only.
+- [appflash-take] -- `capabilities::ProcessFlashTakeCapability`,
+  `Process::{take,return}_programmable_flash`, `AppFlash::set_token_flash`
+  (`capsules/extra/src/app_flash_driver.rs`). Only
+  `microbit_v2-test-dynamic-app-load` uses it. Verified: compiled only.
+- [split-sections] -- `ProcessStandard::ready()` = state-ready &&
+  `has_all_flash()`; `switch_to` refuses without both tokens;
+  `restart_pending` for a restart requested while flash is away.
+  Verified: QEMU only for the always-present case (no suite takes a token
+  from a live process); the away case: compiled only.
+- [ctx-switch-borrow] -- `UserspaceKernelBoundary::switch_to_process(..,
+  process_flash: &[u8])`, lent via `with_joined_bytes` over both cells;
+  cortex-m: `inout("r4")` operand + SVC decode through the slice; riscv:
+  `inout("x11")`. x86 takes the argument and ignores it.
+  Verified: QEMU (cortex-m4 an386, rv32). Other cortex-m variants and x86:
+  compiled only.
+- [allow-ro-enter] -- `Process::with_flash_buffer` -> `FlashBufferLend
+  {Lent, NotFlash, Away}`; `ReadOnlyProcessBuffer::enter` asks it first
+  (`processbuffer::enter_readonly`), `AlreadyInUse` while away.
+  Verified: Miri (`read_only_allow_buffer_in_flash`, through
+  `enter_readonly`). QEMU presumably hits the `Lent` path (any app that
+  prints a `const` string allows a flash-backed buffer) but nothing checks
+  for it specifically. `Away`: Miri only.
+- Board side (phase 6) -- `load_processes_from_token`, app memory via
+  `claim_linker_region_mut!` on all 20 claiming boards, x86 bounds macro.
+  Verified: compiled only.
+
+### What is still hatched (`TODO(scratch)`, file:line at the tip)
+
+- `kernel/src/process_flash.rs:398` -- `from_static_slice` itself.
+- `kernel/src/process_loading.rs:152` -- the slice-taking `load_processes`
+  shim, its only caller; 46 boards still use it. Deletable once opentitan's
+  OTBN use of app flash has an owner (survey under Design questions).
+- `kernel/src/process_loading.rs:802` -- `ProcessCheckerMachine::check`
+  error does not hand the binary (and its flash) back.
+- `kernel/src/process_checker.rs:523` -- a policy returning the wrong token
+  is only detected, the flash is lost.
+- `kernel/src/process_standard.rs:2991` -- `return_flash_app` checks the
+  returned token by address, not by region identity.
+- `capsules/system/src/process_checker/basic.rs:125`, `signature.rs:87` --
+  digest HIL takes `'static` buffers; copy through a RAM chunk.
+- `capsules/extra/src/app_flash_driver.rs:125` -- by-address write path
+  kept for boards without a token flash driver (`boards/microbit_v2`).
+- `arch/x86/src/boundary/boundary_impl.rs:186` -- flash pointer not passed
+  into the x86 context-switch asm.
+No `TODO(strict-prov)` remains in the tree.
+
+Not hatches but open by design (see the log): the by-address flash HILs
+can still reach app flash; RAM has none of this; page granularity vs
+byte-range tokens; stranded tokens on stuck state machines.
+
+### Size (`.text` from `llvm-size -A`, bytes, cumulative)
+
+| after              | an386 apploader | delta | nrf52840dk-dynamic-apps-and-policies | delta |
+|--------------------|----------------:|------:|-------------------------------------:|------:|
+| base `85ff79241`   |           76424 |       |                               168000 |       |
+| phase 1            |           77028 |  +604 |                               169232 | +1232 |
+| phase 2+3          |           78764 | +1736 |                               171056 | +1824 |
+| phase 4            |           79252 |  +488 |                               172112 | +1056 |
+| phase 5            |           80804 | +1552 |                               175276 | +3164 |
+| phase 6            |      80856 | +52 |                          175348 | +72 |
+| total              |                 | +4432 |                                 | +7348 |
+
+Phase 6 on these two boards is only the app-memory claim (and, on the
+tutorial board, a clippy rewrite of a loop in the NVMC token path).
+RAM, from the per-phase notes: +256 B chunk buffer per capsule checker;
+12 B per pool slot (`NUM_PROCS + 3`); +3 words, 2 cell tags and 1 byte per
+process; one 4096 B `NrfPage` for the NVMC token path replacing the one
+`NonvolatileToPages` had. Synchronous board for comparison: hifive1 `.text`
++128 B for claims + token instead of the slice shim.
+
+Total diff vs `85ff79241` (excluding this file): 71 files changed, 4649 insertions(+), 1574
+deletions(-).
+
 ## Ground rules
 
 - Never use `expose_provenance` / `with_exposed_provenance` / int-to-ptr `as`
@@ -81,6 +231,7 @@ Avoid "writable/writeable" (collides with TBF writeable flash regions).
 6. Boards: representative set only -- an386 apploader, qemu_rv32_virt,
    microbit_v2 dynamic, nrf52840dk dynamic, one x86 board (needs a bounds
    macro). Remove `from_static_slice` if feasible, else keep shim + note.
+   (Done as: shim kept; plus hifive1 and plain nrf52840dk; see phase 6.)
 
 ## Verification
 
@@ -393,6 +544,54 @@ what the next phase needs to know)
     failure as master's `test_transmute_from_immutable_slice` (checked with
     a throwaway test: SB fails, TB passes). It goes away with the hatch.
 
+- Phase 6 (boards, synchronous loader, hygiene): DONE for the representative
+  set; `from_static_slice` is KEPT as a `TODO(scratch)` shim (46 unconverted
+  call sites; see "from_static_slice survey" under Design questions).
+  NOT run: anything but compilation, clippy, rustfmt and Miri. In particular
+  the x86 bounds macro was only checked by disassembly (see Gotchas), and the
+  converted synchronous boards (`qemu_i486_q35`, `qemu_rv32_virt`,
+  `nordic/nrf52840dk`, `hifive1`) have never booted with this change. If the
+  coordinator's rv32 suite uses `qemu_rv32_virt-test-ci` it does NOT cover
+  the synchronous path at all; plain `boards/qemu_rv32_virt` would.
+  - x86: `x86::support::linker_region_bounds` (`arch/x86/src/support.rs`),
+    same contract and host fallback as the cortex-m / riscv macros.
+  - Synchronous loader: new `kernel::process::load_processes_from_token(
+    kernel, chip, app_flash: ReadOnlyFlashToken, app_memory: &'static mut
+    [MaybeUninit<u8>], fault_policy, cap) -> Result<ReadOnlyFlashToken,
+    ProcessLoadError>`; the `Ok` value is the unscanned tail of app flash.
+    `load_processes(.., &'static [u8], &'static mut [u8], ..)` is now a thin
+    shim over it (the only caller of `from_static_slice`).
+  - Boards converted to claim app flash + pass a token to the synchronous
+    loader: `qemu_i486_q35` (x86), `nordic/nrf52840dk` (cortex-m),
+    `hifive1` and `qemu_rv32_virt` (riscv). Their `_sapps`/`_eapps`/
+    `_sappmem`/`_eappmem` extern declarations are removed.
+  - App memory: every board that claims app flash (these 4 + the 16 on the
+    loader component) now gets app RAM from `claim_linker_region_mut!`;
+    `SequentialProcessLoaderMachine::new` and
+    `ProcessLoaderSequentialComponent::new` take `&'static mut
+    [MaybeUninit<u8>]`. No `_sappmem` extern is left on those 20 boards.
+  - imix: stale storage-overlap SAFETY text/TODO replaced. No board-level
+    `TODO(strict-prov)` of any kind is left (`grep` is empty outside these
+    notes); the only `TODO(strict-prov)` were the two this phase turned into
+    `TODO(scratch)`.
+  - Hygiene: `cargo fmt` (whole workspace; phase 5 had not run it), `make
+    allcheck` clean, `make clippy` clean after fixing 8 findings (6 from
+    earlier phases: doc-paragraph length x5 incl. one in `components`,
+    needless lifetime, `chunks_exact` in the NVMC token path; 2 mine: missing
+    SAFETY tag, `map().unwrap_or_else()` on the four boards). A trait doc
+    comment that phase 1 had accidentally glued onto `ProcessName` is back on
+    `trait Process`.
+  - Builds (all `make -C boards/...`, zero warnings): the 8 boards in the
+    phase-6 task list, `hifive1`, `raspberry_pi_pico`,
+    `opentitan/earlgrey-cw310`, `microbit_v2`, and every other board whose
+    `main.rs` was touched for the app-memory claim (qemu_rv32_virt-test-ci,
+    -syscall-return-test, qemu_rv32_virt-tutorial, apollo3/lora_things_plus,
+    makepython-nrf52840, nrf52840dk hotp / thread tutorials, nrf52840dk
+    test-appid-{sha256,tbf,ecdsap256}, test-invs). Nothing known broken.
+  - Miri: 30 tests pass under Stacked and Tree Borrows (no new tests: the
+    synchronous loader needs a `Kernel` and a `Chip`, no mock exists).
+  - Size: see the table in "State of the scratch build".
+
 ## Decisions
 
 (append: `- [phase N] decision -- why`)
@@ -575,6 +774,32 @@ what the next phase needs to know)
 - [phase 5] x86: signature only. The naked `switch_to_user` would take a
   third cdecl argument it ignores; not worth it for scratch.
 
+- [phase 6] Synchronous loader: token-taking SIBLING
+  (`load_processes_from_token`) + the old slice entry point kept as a shim,
+  rather than changing `load_processes` in place -- 50 call sites, and the
+  point was to assess `from_static_slice`, not to delete it by brute force.
+- [phase 6] Unused flash on synchronous-loader boards: the unscanned TAIL
+  is returned to the board as a `ReadOnlyFlashToken`; flash of skipped TBF
+  objects (padding, disabled, unparsable, failed `create`) is dropped inside
+  the loader (leaked until reboot). Rejected: giving these boards a pool
+  (`FlashBank` + slots + the `FlashPoolCapability`: RAM and code for boards
+  that by definition never write app flash), and silently dropping
+  everything (then nothing in the signature says flash is being leaked).
+  Honest assessment: no board can DO anything with the tail today (pool
+  operations are `pub(crate)`), so all four converted boards drop it; and it
+  costs every board its `.unwrap_or_else(|err| ..)` idiom (see Gotchas).
+  For a real design either return `()` and document the leak, or make the
+  tail the seed of a board-owned pool.
+- [phase 6] App memory crosses the loader API as `&'static mut
+  [MaybeUninit<u8>]` (what `claim_linker_region_mut!` returns) and is turned
+  into the `*mut [u8]` the loader already used internally by a pointer cast.
+  Rejected: `assume_init` at the board (app RAM is NOT initialized), and
+  keeping `&'static mut [u8]` (then every board needs an `unsafe` cast it
+  cannot justify).
+- [phase 6] x86 bounds macro uses `mov reg, offset sym` (absolute imm32,
+  `R_386_32`), not `lea reg, [sym]` as `start.rs` does: same encoding size,
+  and it cannot be misread as a memory operand.
+
 ## Gotchas
 
 (append: implementation surprises, things the roadmap did not anticipate)
@@ -714,6 +939,70 @@ what the next phase needs to know)
   back.
 - [phase 5] The process console / `ProcessPrinter` show such a process as
   `Running` or `Yielded`; nothing says "waiting for flash".
+
+- [phase 6] x86 specifics of the bounds macro.
+  - Rust `asm!` on x86 is Intel syntax, where a bare `mov eax, _sapps` is a
+    LOAD from the symbol's address, not the address. With `nomem` that would
+    be a silent lie (and return the first 4 bytes of app flash as a
+    "pointer"). `offset` (or `lea`) is required. Checked by disassembly of
+    `qemu_i486_q35`: `mov esi, 0x150000` / `mov edx, 0x210000` = `_sapps` /
+    `_eapps` from `llvm-nm`. Not executed.
+  - Assumes non-PIC static linking and flat segments (linker address ==
+    `ds`-relative address); both hold for the only x86 target in tree (a
+    custom `i486-unknown-none` JSON with no relocation model set). A PIE or
+    x86_64 kernel would need `lea reg, [rip + sym]`; nothing in the macro
+    contract says "addresses are absolute".
+  - cfg is `all(target_arch = "x86", target_os = "none")` (the rest of
+    `arch/x86` gates on `target_arch = "x86"` alone, which would try to link
+    `_sapps` on an i686 host build).
+  - 32-bit only, like the rest of `arch/x86`: `out(reg)` of a `*mut u8` and
+    a `usize`.
+  - On q35 "app flash" is plain RAM that QEMU's multiboot loader fills
+    (`_sapps` is a NOBITS symbol at 0x150000), so "every byte is
+    initialized" rests on QEMU zeroing RAM, and the kernel itself can write
+    it (ring 0 ignores the read-only user mapping unless CR0.WP is set; not
+    checked which). Same class as an386 / qemu_rv32_virt.
+  - The x86 `[ctx-switch-borrow]` `TODO(scratch)` from phase 5 stands: the
+    board now passes a real token, the boundary takes the borrow, the naked
+    `switch_to_user` still ignores the pointer.
+- [phase 6] Returning a token from the loader breaks the board idiom
+  `load_processes(..).unwrap_or_else(|err| debug!(..))` (the `Ok` type is no
+  longer `()`); `.map(|_| ()).unwrap_or_else(..)` is then rejected by Tock's
+  clippy set (`map_unwrap_or`), so the call becomes `.map_or_else(|err| ..,
+  |_unused_flash| ())`. Small, but it is 50 call sites and makes the
+  conversion not a pure search-and-replace of arguments.
+- [phase 6] The compiler does NOT report unused `extern "C" { static _sapps:
+  u8; }` declarations (function-local or not): all four boards built with
+  zero warnings before I removed them, and clippy is silent too. A mass
+  conversion will leave stale symbol declarations behind unless the script
+  removes them; and, worse, nothing flags a board that claims a region AND
+  still has a stray `addr_of!(_sapps)` use somewhere else (opentitan).
+- [phase 6] Claim-once is unchecked. `claim_linker_region!("_sapps", ..)`
+  can be written twice in a board (or once in a function that runs twice);
+  both invocations compile and each returns "the" region. It is covered
+  only by the macro's safety contract and by `ReadOnlyFlashToken::new`'s
+  ("the only token created from these cells"). `mps2_base` (claim inside a
+  library `start()`) and hifive1 (inside `load_processes_not_inlined`)
+  rely on "this function is called once".
+- [phase 6] App memory is honestly uninitialized, and now the type says so
+  up to the loader. Past that point nothing changed: the kernel hands
+  process RAM to capsules as `&[Cell<u8>]`-like process slices and reads it
+  as `u8` whether or not the app ever wrote it (pre-existing, and the same
+  on master with `from_raw_parts_mut`). The legacy shim has to go the other
+  way (`&mut [u8]` -> `&mut [MaybeUninit<u8>]`, fine).
+- [phase 6] Code size of a claim vs the old symbol arithmetic: hifive1
+  `.text` 67144 (legacy shim call) -> 67272 (claims + token), +128 B. The
+  `asm!` outputs are opaque to the optimizer (`pure` allows merging, not
+  constant folding), so `end - start`, the null check and the `isize::MAX`
+  check are real code, plus two `unwrap` panic sites. The app-memory claim
+  alone cost +52 B (an386 apploader) / +80 B (nrf52840dk tutorial).
+- [phase 6] Correction to a phase-4 note: imix does NOT use `AppFlash`.
+  The only in-tree `AppFlash` users are `boards/microbit_v2` (by address)
+  and `microbit_v2-test-dynamic-app-load` (token path).
+- [phase 6] Host builds (`make allcheck`, docs): the bounds macros return
+  null there, the claim is `None`, and every converted board has an
+  `.unwrap()` on it. Compile-only, so harmless; but a board that is ever
+  RUN on a host (none in tree) cannot use the claim macros as they are.
 
 ## Design questions / feedback
 
@@ -1128,3 +1417,164 @@ what the next phase needs to know)
   Still raw, outside this phase: OTBN binary loading on opentitan (phase 1
   note), boards on `from_static_slice`, and anything a board does with
   `_sapps` directly.
+- [phase 6] FROM_STATIC_SLICE SURVEY (can the shim be deleted?). Yes, with
+  one real exception. Grep-based; only the 4 boards above were actually
+  converted and built.
+  50 call sites of synchronous `load_processes` at the start of this phase
+  (49 board `main.rs` + `qemu_arm_mps2/mps2_base/src/lib.rs`, which serves
+  an385 and an386). ALL of them build app flash with the same
+  `from_raw_parts(addr_of!(_sapps), addr_of!(_eapps) - addr_of!(_sapps))`
+  idiom; none computes the region at run time, none takes it from anywhere
+  but the linker script, and every arch in use has a bounds macro
+  (cortex-m0/0p/3/4/4f/7/33 re-export `cortexm::support`, rv32i/rv64i
+  re-export `riscv::support`, x86 as of this phase). The Python used here
+  (regex over the idiom, bounds path picked from the arch crate, extern
+  cleanup, `.map_or_else`) should convert the remaining 46 except items 1
+  and 3 below (estimated from the grep; not run on them).
+  `from_static_slice` has no other caller: no `boards/components` helper
+  takes app flash as a slice (the loader component already takes a token),
+  and no test in `kernel/` or `capsules/` fabricates flash through it (the
+  Miri tests build tokens with `ReadOnlyFlashToken::new` over leaked cells).
+  NOT mechanical:
+  1. `boards/opentitan/earlgrey-cw310` -- the one real blocker. `main.rs`
+     builds a SECOND `&'static [u8]` over all of app flash for
+     `otbn::find_app("otbn-rsa", ..)`, which walks TBF headers itself and
+     returns integer addresses; `lowrisc::rsa::OtbnRsa` (and
+     `tests/otbn.rs`) later turn those into slices with `imem_start as
+     *const u8` and feed them to the OTBN. So a TBF object in app flash is
+     consumed by a kernel driver, by address, for the life of the system.
+     The lookup itself could be a transient `with_bytes` on the token before
+     it goes to the loader; the later reads need an owner the roadmap does
+     not have: a token split off for a "kernel-owned TBF object" (then the
+     synchronous loader must skip a hole, or be given two tokens), or a copy
+     to RAM. Same shape as the digest finding (phase 1).
+  2. `boards/microbit_v2` -- compiles mechanically, but its `AppFlash`
+     writes app flash by address through the NVMC, so the claim's "nothing
+     else accesses the region" is false unless the board is also moved to
+     `set_token_flash` + the NVMC token path + a
+     `ProcessFlashTakeCapability` (as the dynamic configuration was in
+     phase 4).
+  3. `boards/tutorials/nrf52840dk-root-of-trust-tutorial` -- no arch crate
+     in its `Cargo.toml` (only `nrf52840`), so the bounds macro path needs a
+     new dependency or a re-export through the chip / board library crate.
+     Trivial, not regex-able. (Argues for chips re-exporting their arch's
+     `support`.)
+  4. `boards/qemu_arm_mps2/mps2_base` -- library crate shared by two
+     boards with different cores; depends on generic `cortexm`, so
+     `cortexm::support::linker_region_bounds` works, but the claim sits in a
+     library function and relies on it being called once.
+  Mechanical to compile, but the SAFETY comment needs per-board thought:
+  5. Boards with a by-address flash user whose range is a board constant
+     next to app flash: imix (`0x60000..0x80000` + `_sstorage`),
+     stm32f3discovery, wm1110dev (nonvolatile storage driver),
+     opentitan (TicKV through `flash_ctrl`), every nRF52 board with the
+     NVMC behind a `hil::flash` client. "Nothing else accesses the region"
+     is then a statement about integers in `main.rs` (see holes below).
+  6. Simulator / RAM-backed "flash": qemu_i486_q35, qemu_rv32_virt,
+     qemu_rv64_virt, an385/an386, litex/sim, veer_el2_sim. Linker regions
+     like any other; "initialized before the kernel starts" rests on the
+     simulator or loader, and the region is CPU-writable.
+  7. esp32-c3 boards: app flash is SPI flash seen through the flash cache
+     at `0x42100000`; `chips/esp32-c3/src/flash.rs` suspends that cache
+     around flash operations. "Readable for the rest of the program" needs
+     an argument there. Not investigated further.
+  Outside the tree: every out-of-tree board breaks (signature), as does any
+  board with its own loader built on the public pieces.
+  Things the survey looked for and did NOT find: host/simulator boards that
+  run as a host process, boards whose apps are not memory-mapped, boards
+  computing `_sapps` at run time, boards with two app regions.
+  Verdict: delete `from_static_slice` and the slice-taking `load_processes`
+  together once (1) has an answer; until then one board would keep the
+  hatch alive, and with it the Stacked-Borrows failure for flash-backed
+  read-only buffers noted at the end of phase 5.
+- [phase 6] THE SHIM'S SAFETY CONTRACT IS BREAKABLE FROM SAFE CODE.
+  `from_static_slice` says "nothing may write through this token or any
+  token derived from it". But `ProcessStandard::create` turns part of every
+  token into a `ProgrammableFlashToken`, and `take_programmable_flash` +
+  a `TokenFlash` driver (both safe, one behind a capability a board mints)
+  will write through it. No board does both today (plain microbit_v2 uses
+  the by-address `AppFlash`), so it is latent -- but it shows that a
+  provenance restriction cannot ride along on a token type that has a
+  programmable mode. Either tokens from the shim must be a distinct,
+  never-programmable type (then `ProcessStandard` needs to be generic or
+  hold an enum), or the shim cannot exist next to [appflash-take]. One more
+  reason to delete rather than keep it.
+- [phase 6] What the synchronous loader's leftover says about the model.
+  The roadmap's owners list has no entry for "nobody, forever". On the ~50
+  synchronous boards most of app flash ends up exactly there: dropped
+  tokens. That is sound (a dropped token is flash nobody can touch through
+  the token system), but it means "every byte is owned by exactly one
+  token" (phase 2 invariant) is really "at most one", and it leaves the
+  region open to by-address users with no token-level conflict to detect.
+  A cheap way to make the leak deliberate: a `#[must_use]` on the token
+  types plus an explicit `forget`-style sink (`FlashToken::abandon(self)`).
+- [phase 6] REMAINING SOUNDNESS HOLES AGAINST APP FLASH (sweep of the
+  representative boards; none fixed here). "Prevented?" = does the token
+  model as built stop it.
+  1. By-page flash HIL reaches any page. `chips/nrf52/src/nvmc.rs:353,383`
+     (`(page_number * PAGE_SIZE) as *const u32 / u8` -- int-to-ptr, then
+     read; erase/program by page number), `chips/sam4l/src/flashcalw.rs:
+     715,796`; `stm32f303xc/flash.rs`, `lowrisc/flash_ctrl.rs`,
+     `apollo3/flashctrl.rs`, `esp32-c3/flash.rs`, `qemu_virt_chip/
+     pflash.rs` implement the same by-page HIL (not read line by line). Any `hil::flash` client can read, erase or program app
+     flash pages. Prevented? No. Fix: the chip driver is constructed with
+     (or told) the claimed app region and refuses by-page operations inside
+     it; or non-app flash becomes claimed regions too and the by-page HIL
+     takes tokens (which also removes the casts).
+  2. Address-range capsules over (1): `capsules/extra/src/
+     nonvolatile_to_pages.rs` (any address), `nonvolatile_storage_driver.rs`
+     (userspace + kernel ranges are four `usize` from the board; e.g.
+     `boards/imix/src/main.rs:687`, stm32f3discovery, wm1110dev),
+     `isolated_nonvolatile_storage_driver.rs` (start + length from the
+     board; nrf52840dk tutorials use a `storage_volume!` in kernel flash,
+     test-invs an external SPI flash), `MuxFlash`/`FlashUser`, TicKV/KV
+     (opentitan: moved out of app flash by #5430, still just a constant),
+     `Log` (imix/nano33ble tests, on a `storage_volume!`). All correct as
+     configured; nothing ties their ranges to "not app flash". The imix
+     overlap #5430 fixed was exactly this, found by reading. Prevented? No.
+     Fix: as (1); or the storage component takes the complement of the
+     claimed region as its own claim.
+  3. Legacy `AppFlash` path: `capsules/extra/src/app_flash_driver.rs:125`
+     (`TODO(scratch)`), used by `boards/microbit_v2`: writes a running
+     process's own flash by address through `NonvolatileToPages` + NVMC
+     while the kernel holds `&[u8]` borrows of it (header, and now the
+     context-switch slice). Prevented? Only on boards that call
+     `set_token_flash`. Fix: delete the by-address path.
+  4. `load_processes` shim / `from_static_slice` (46 boards): tokens whose
+     provenance forbids writes but whose type allows them (finding above),
+     and flash-backed read-only buffers lent as cells from a `&[u8]`
+     (Stacked Borrows failure, phase 5). Prevented? No. Fix: delete.
+  5. Second raw view of app flash: opentitan OTBN (`boards/opentitan/
+     earlgrey-cw310/src/main.rs:787`, `src/otbn.rs:88`, `src/tests/
+     otbn.rs:111-128`): `&'static [u8]` over the whole region plus
+     int-to-ptr slices into it. Read-only, so harmless next to
+     `from_static_slice`; a second claim-less alias once the board claims.
+     Prevented? No (see "claim-once is unchecked"). Fix: survey item 1.
+  6. Writer confinement: `WritingFlashToken::as_mut_ptr()`
+     (`kernel/src/process_flash.rs`) has provenance for the whole claimed
+     region (phase 4 finding). A `TokenFlash` driver can write outside its
+     token. Prevented? By contract only. Fix: drop `as_mut_ptr`, keep
+     `addr()` + the bounds-checked volatile accessors.
+  7. Board-local RAM "flash": `qemu_arm_mps2_an386-test-apploader/src/
+     ram_nonvolatile_storage.rs:101` still has `pub unsafe fn new_at(*mut
+     [u8], ..)`; the board no longer points it at app flash (phase 4), but
+     it is the same by-address shape. Prevented? By `unsafe` only.
+  8. CPU-writable "flash" on simulator boards (an386, qemu_rv32_virt,
+     qemu_i486_q35, ...): the region is RAM. The kernel never writes it
+     except through tokens, and processes get it read/execute-only from the
+     MPU/PMP/page tables -- IF the board enables protection; a kernel bug
+     or a DMA-capable device (virtio on rv32_virt/q35) is not stopped by hardware as on real
+     flash. Prevented? No more than any RAM corruption.
+  9. Things looked at and found clean: `kernel/src/debug.rs` and the panic
+     path (prints addresses and process state; process names come through
+     the shared token-cell lend, which works while a switch holds the
+     borrow); `ProcessStandard::print_full_process` and
+     `capsules/system/src/process_printer.rs` (addresses only; grep finds
+     no pointer casts or raw reads in either); the arch fault handlers
+     (stacked frames in RAM; cortex-m SVC decode is through the lent slice
+     since phase 5); `capsules/core/src/process_console.rs` (no memory or
+     flash dump command; `kernel`/`process` print addresses); `memop`
+     (provenance-free pointers to userspace only); the app loader capsule
+     and dynamic binary storage (tokens). Not a kernel matter but worth a
+     sentence in a real design: a debugger or bootloader rewriting app flash
+     under a running kernel is outside the model by assumption.

@@ -610,6 +610,7 @@ fn pool_insert(
 }
 
 /// Take the token for exactly `[addr, addr + len)` out of the pool `slots`.
+///
 /// The range must lie within one range of the pool; what is left of that
 /// range stays in the pool. Returns `None`, and leaves the pool unchanged, if
 /// the range is not in the pool, or if splitting it needs a slot and the pool

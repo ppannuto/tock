@@ -366,10 +366,10 @@ impl BinaryVersion {
     }
 }
 
-/// This trait represents a generic process that the Tock scheduler can
-/// schedule.
-/// The name of a process, for printing and comparing. The name is borrowed
-/// from the process's flash only while it is printed or compared.
+/// The name of a process, for printing and comparing.
+///
+/// The name is borrowed from the process's flash only while it is printed or
+/// compared.
 #[derive(Clone, Copy)]
 pub struct ProcessName<'a>(&'a dyn Process);
 
@@ -398,7 +398,7 @@ impl PartialEq for ProcessName<'_> {
     }
 }
 
-impl<'a> dyn Process + 'a {
+impl dyn Process + '_ {
     /// Get the name of the process, to print or compare.
     pub fn get_process_name(&self) -> ProcessName<'_> {
         ProcessName(self)
@@ -422,6 +422,8 @@ impl<'a> dyn Process + 'a {
     }
 }
 
+/// This trait represents a generic process that the Tock scheduler can
+/// schedule.
 pub trait Process {
     /// Returns the process's identifier.
     fn processid(&self) -> ProcessId;

@@ -161,7 +161,7 @@ pub fn load_processes<C: Chip>(
         kernel,
         chip,
         app_flash,
-        // `&mut [u8]` -> `&mut [MaybeUninit<u8>]`: same layout, weaker
+        // SAFETY: `&mut [u8]` -> `&mut [MaybeUninit<u8>]`: same layout, weaker
         // validity; nothing reads through it as `u8` again (the loader only
         // keeps a raw pointer).
         unsafe { &mut *(core::ptr::from_mut(app_memory) as *mut [MaybeUninit<u8>]) },
