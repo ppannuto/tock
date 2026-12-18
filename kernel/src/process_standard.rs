@@ -1698,10 +1698,8 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
                             // all of the process's flash, borrowed from its
                             // tokens for the duration of the call.
                             unsafe {
-                                let (switch_reason, optional_stack_pointer) = self
-                                    .chip
-                                    .userspace_kernel_boundary()
-                                    .switch_to_process(
+                                let (switch_reason, optional_stack_pointer) =
+                                    self.chip.userspace_kernel_boundary().switch_to_process(
                                         self.mem_start(),
                                         self.app_break.get(),
                                         stored_state,

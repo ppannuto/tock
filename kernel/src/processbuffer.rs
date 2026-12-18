@@ -444,34 +444,35 @@ unsafe impl ReadableProcessBuffer for ReadOnlyProcessBuffer {
     {
         match self.process_id {
             None => Err(process::Error::NoSuchApp),
-            Some(pid) => pid
-                .kernel
-                .process_map_or(Err(process::Error::NoSuchApp), pid, |process| {
-                    // SAFETY: `kernel.process_map_or()` validates that
-                    // the process still exists and its memory is still
-                    // valid. In particular, `Process` tracks the "high water
-                    // mark" of memory that the process has `allow`ed to the
-                    // kernel. Because `Process` does not feature an API to
-                    // move the "high water mark" down again, which would be
-                    // called once a `ProcessBuffer` has been passed back into
-                    // the kernel, a given `Process` implementation must assume
-                    // that the memory described by a once-allowed
-                    // `ProcessBuffer` is still in use, and thus will not
-                    // permit the process to free any memory after it has
-                    // been `allow`ed to the kernel once. This guarantees
-                    // that the buffer is safe to convert into a slice
-                    // here. For more information, refer to the
-                    // comment and subsequent discussion on tock/tock#2632:
-                    // https://github.com/tock/tock/pull/2632#issuecomment-869974365
-                    unsafe {
-                        enter_readonly(
-                            self.ptr,
-                            self.len,
-                            |f| process.with_flash_buffer(self.ptr.addr(), self.len, f),
-                            fun,
-                        )
-                    }
-                }),
+            Some(pid) => {
+                pid.kernel
+                    .process_map_or(Err(process::Error::NoSuchApp), pid, |process| {
+                        // SAFETY: `kernel.process_map_or()` validates that
+                        // the process still exists and its memory is still
+                        // valid. In particular, `Process` tracks the "high water
+                        // mark" of memory that the process has `allow`ed to the
+                        // kernel. Because `Process` does not feature an API to
+                        // move the "high water mark" down again, which would be
+                        // called once a `ProcessBuffer` has been passed back into
+                        // the kernel, a given `Process` implementation must assume
+                        // that the memory described by a once-allowed
+                        // `ProcessBuffer` is still in use, and thus will not
+                        // permit the process to free any memory after it has
+                        // been `allow`ed to the kernel once. This guarantees
+                        // that the buffer is safe to convert into a slice
+                        // here. For more information, refer to the
+                        // comment and subsequent discussion on tock/tock#2632:
+                        // https://github.com/tock/tock/pull/2632#issuecomment-869974365
+                        unsafe {
+                            enter_readonly(
+                                self.ptr,
+                                self.len,
+                                |f| process.with_flash_buffer(self.ptr.addr(), self.len, f),
+                                fun,
+                            )
+                        }
+                    })
+            }
         }
     }
 }

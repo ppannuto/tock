@@ -155,11 +155,6 @@ pub unsafe fn main() {
     // PROCESS LOADING
     //--------------------------------------------------------------------------
 
-    extern "C" {
-        static mut _sappmem: u8;
-        static _eappmem: u8;
-    }
-
     // SAFETY: `_sapps` and `_eapps` bound the app flash region in the standard
     // Tock linker script, and it is readable. Nothing else accesses it except
     // through these cells.
@@ -175,10 +170,16 @@ pub unsafe fn main() {
     // and this is the only token created from these cells. Nothing else
     // accesses them.
     let app_flash = unsafe { kernel::process_flash::ReadOnlyFlashToken::new(app_flash_cells) };
-    let app_memory = core::slice::from_raw_parts_mut(
-        core::ptr::addr_of_mut!(_sappmem),
-        core::ptr::addr_of!(_eappmem) as usize - core::ptr::addr_of!(_sappmem) as usize,
-    );
+    let app_memory = unsafe {
+        // SAFETY (scratch): `_sappmem`/`_eappmem` bound app RAM in the linker
+        // script; nothing else on this board accesses it.
+        kernel::utilities::helpers::claim_linker_region_mut!(
+            "_sappmem",
+            "_eappmem",
+            rv32i::support::linker_region_bounds
+        )
+    }
+    .unwrap();
 
     let _loader = components::loader::sequential::ProcessLoaderSequentialComponent::new(
         checker,

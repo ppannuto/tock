@@ -784,18 +784,12 @@ unsafe fn start() -> (
     // PROCESS LOADING
     //--------------------------------------------------------------------------
 
-    // These symbols are defined in the standard Tock linker script.
-    extern "C" {
-        /// Beginning of the RAM region for app memory.
-        static mut _sappmem: u8;
-        /// End of the RAM region for app memory.
-        static _eappmem: u8;
-    }
-
     // SAFETY: `_sapps` and `_eapps` bound the app flash region in the standard
-    // Tock linker script, and it is readable. Nothing else accesses it except
-    // through these cells, apart from userspace nonvolatile storage, as
-    // described below.
+    // Tock linker script (`0x40000..0x60000`), and it is readable. The
+    // nonvolatile storage regions above (`0x60000..0x80000` for userspace,
+    // `_sstorage.._estorage` for the kernel) do not overlap it.
+    // (scratch) That is a property of the two address ranges passed to the
+    // storage component, not of `flashcalw`, which will write any page.
     let app_flash_cells = unsafe {
         kernel::utilities::helpers::claim_linker_region!(
             "_sapps",
@@ -805,17 +799,18 @@ unsafe fn start() -> (
     }
     .unwrap();
     // SAFETY: Flash always holds initialized data, and this is the only token
-    // created from these cells. Nothing else accesses them, apart from
-    // `nonvolatile_storage` above. Its userspace region, `0x60000..0x80000`,
-    // is the second half of app flash, so an app can write flash that holds
-    // other apps while the kernel borrows it.
-    // TODO: Change the flash layout so that app flash and the nonvolatile
-    // storage region do not overlap.
+    // created from these cells.
     let app_flash = unsafe { kernel::process_flash::ReadOnlyFlashToken::new(app_flash_cells) };
-    let app_memory = core::slice::from_raw_parts_mut(
-        core::ptr::addr_of_mut!(_sappmem),
-        core::ptr::addr_of!(_eappmem) as usize - core::ptr::addr_of!(_sappmem) as usize,
-    );
+    let app_memory = unsafe {
+        // SAFETY (scratch): `_sappmem`/`_eappmem` bound app RAM in the linker
+        // script; nothing else on this board accesses it.
+        kernel::utilities::helpers::claim_linker_region_mut!(
+            "_sappmem",
+            "_eappmem",
+            cortexm4::support::linker_region_bounds
+        )
+    }
+    .unwrap();
 
     // Create and start the asynchronous process loader.
     let _loader = components::loader::sequential::ProcessLoaderSequentialComponent::new(

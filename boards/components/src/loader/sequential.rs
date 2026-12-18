@@ -55,7 +55,7 @@ pub struct ProcessLoaderSequentialComponent<
     appid_policy: &'static dyn kernel::process_checker::AppIdPolicy,
     storage_policy: &'static dyn kernel::process::ProcessStandardStoragePermissionsPolicy<C, D>,
     app_flash: kernel::process_flash::ReadOnlyFlashToken,
-    app_memory: &'static mut [u8],
+    app_memory: &'static mut [core::mem::MaybeUninit<u8>],
     proc_manage_cap: CAP,
 }
 
@@ -75,7 +75,7 @@ impl<
         appid_policy: &'static dyn kernel::process_checker::AppIdPolicy,
         storage_policy: &'static dyn kernel::process::ProcessStandardStoragePermissionsPolicy<C, D>,
         app_flash: kernel::process_flash::ReadOnlyFlashToken,
-        app_memory: &'static mut [u8],
+        app_memory: &'static mut [core::mem::MaybeUninit<u8>],
         proc_manage_cap: CAP,
     ) -> Self {
         Self {
