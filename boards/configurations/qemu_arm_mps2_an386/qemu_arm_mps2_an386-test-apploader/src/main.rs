@@ -390,8 +390,10 @@ unsafe fn start() -> (&'static kernel::Kernel, Platform, &'static ChipHw) {
     // the linker-defined app flash region), and its cells permit writes. The
     // only other access to it is through the kernel's flash tokens, which only
     // read it -- see this section's comment and
-    // `RamNonvolatileStorage::new_at()`'s safety doc. As on other boards,
-    // nothing yet prevents a write while the kernel borrows the same flash.
+    // `RamNonvolatileStorage::new_at()`'s safety doc. Dynamic binary storage
+    // holds the token for every range it has this driver write, so the
+    // kernel cannot borrow that flash during the write; the write itself
+    // still goes through this driver's own pointer, by address.
     let dynamic_app_storage =
         static_init!(ram_nonvolatile_storage::RamNonvolatileStorage, unsafe {
             ram_nonvolatile_storage::RamNonvolatileStorage::new_at(

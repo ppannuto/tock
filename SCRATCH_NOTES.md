@@ -142,11 +142,89 @@ what the next phase needs to know)
     to a page by `.storage` and did not move from 77868): an386 apploader
     76424 -> 77028 (+604). nrf52840dk-dynamic-apps-and-policies
     168000 -> 169232 (+1232) and +256 B RAM for the chunk buffer.
-  - For phase 2: `ProcessBinary::create` and `ProcessStandard::create` still
-    drop tokens on error. While a check is in flight `pb.flash` is ONLY the
-    footers (`integrity_region_taken`); only `ProcessCheckerMachine` ever
-    holds a binary in that state. The TBF footers are inside `flash_app`
-    (the programmable token) -- see Design questions.
+- Phase 2 ([two-sections] + [flash-addrs] + tokens back from `create`) and
+  phase 3 ([unused-flash] pool + [into-programmable]): DONE.
+  `FlashToken::alias` is deleted; the loader's `flash_bank` alias is gone.
+  NOT run: QEMU end-to-end (coordinator), clippy, hardware. The dynamic
+  load path (setup / write / finalize / load) was reasoned through against
+  `tools/ci/qemu-virt-ci-runner/src/boards/qemu_an386_appload.rs` but has
+  only been compiled; unload / uninstall likewise (no QEMU test covers them).
+  - Ownership invariant: every byte of a claimed app-flash region is owned by
+    exactly one token, held by exactly one of: the loader's scan cursor
+    (`SequentialProcessLoaderMachine::flash`: all of flash at boot, a new
+    binary at runtime), a `ProcessBinary` (whole, or footers-only while a
+    credential checker has the integrity token), a process (`flash_header` +
+    `flash_app`), the pool (`FlashBank`), or dynamic binary storage
+    (`app_flash` for the app being installed, `writing` for a write in
+    progress). Known ways a token leaves the invariant by being dropped
+    (leaked, safe): pool full; a policy that never calls back / returns the
+    wrong token; `ProcessCheckerMachine::check` erroring; dynamic storage
+    stuck in `State::Fail`; all boards that use synchronous `load_processes`
+    (no pool there at all).
+  - `kernel/src/process_flash.rs`: `FlashBank<'a>` = region bounds as plain
+    addresses + `MapCell<&'a mut [Option<ProgrammableFlashToken>]>`. Pure
+    slice functions `pool_insert` (coalesces with predecessor and successor,
+    hands the token back when full) and `pool_take(addr, len)` (exact range
+    out of one entry, leftovers stay, refuses when a mid-range split needs a
+    slot and there is none). `FlashBank::{new(region, slots, cap), insert,
+    take, with_bytes_at, for_each_range, start_addr, end_addr}`; all but
+    `new` and the bounds are `pub(crate)`. New `FlashToken::{addr, end_addr}`.
+    `into_programmable(self, &dyn FlashPoolCapability)` is `pub`;
+    `into_programmable_internal` and `KernelFlashPoolCapability` are
+    `pub(crate)` for the kernel's own use.
+  - `capabilities::FlashPoolCapability`: needed for `FlashBank::new`,
+    `into_programmable`, `SequentialProcessLoaderMachine::new` and
+    `Process::release_flash`. Boards pass
+    `create_capability!(ProcessManagementCapability, FlashPoolCapability)` to
+    `ProcessLoaderSequentialComponent` (all 16 boards using it were updated);
+    `process_loader_sequential_component_static!` allocates the pool,
+    `NUM_PROCS + 3` slots (see Decisions).
+  - Loader (`process_loading.rs`): at boot the cursor walks flash; TBF
+    objects that do not become binaries (padding, disabled, parse errors),
+    binaries rejected by the checker / with no slot / blocked by a newer
+    version / failing `ProcessStandard::create`, and whatever is left when
+    the scan ends all go to the pool. `discover_process_binary`,
+    `load_process`, `ProcessBinary::create`, `ProcessStandard::create` return
+    the token on every error path. The by-address scan
+    (`scan_flash_for_process_binaries`, `compute_new_process_binary_address`,
+    `compute_padding_requirement_and_neighbors`,
+    `check_if_within_flash_bounds`) is replaced by
+    `find_space_in_unused_range`, which walks TBF objects inside each pool
+    range through the pool's tokens (`check_flash_for_new_address` keeps its
+    signature). New `take_unused_flash(addr, len)`, `return_unused_flash`,
+    `load_new_process_binary(token)`.
+  - Dynamic binary storage: `setup` takes the new app's range out of the pool
+    into `app_flash`; every flash write goes through
+    `begin_write(addr, len)` (token = `app_flash` if it covers the write,
+    else that exact range from the pool, else the write is REFUSED) and
+    `end_write()` (in `write_done`); `load` moves `app_flash` to the loader;
+    abort/failure paths return it to the pool. `unload` returns the removed
+    process's flash to the pool via `Process::release_flash`, which is what
+    makes `uninstall` able to write it.
+  - `ProcessStandard`: `flash_header: MapCell<ReadOnlyFlashToken>`,
+    `flash_app: MapCell<ProgrammableFlashToken>`, plus
+    `flash_start_addr` / `flash_non_protected_start_addr` / `flash_end_addr`.
+    `pub(crate) take_flash_app()` / `return_flash_app(token)` exist for phase
+    4 and are unused (`#[allow(dead_code)]`); they are inherent methods, so
+    phase 4 must still expose them through `dyn Process` (as was done for
+    `release_flash`) for the app flash driver capsule. `reset()` fails if
+    either token is away -- that is the ONLY guard today; [split-sections]
+    (phase 5) must make the scheduler respect it.
+  - Builds: the six listed boards + `qemu_rv32_virt-test-ci`; `make allcheck`
+    clean (nothing known broken).
+  - Miri: 24 tests pass under Stacked and Tree Borrows (4 new pool tests in
+    `process_flash::miri_tests`: coalesce, take/split, full pool, other
+    region; 2 placement tests in `process_loading::miri_tests`; the alias
+    test is deleted).
+  - Size (`.text`, `llvm-size -A`): an386 apploader 77028 -> 78764 (+1736);
+    nrf52840dk-dynamic-apps-and-policies 169232 -> 171056 (+1824). RAM: 12 B
+    per pool slot, +3 words and 2 cell tags per process.
+  - For phase 4: the three `TODO(strict-prov): [flash-hil]` markers in
+    `dynamic_binary_storage.rs` (`writing` field, `write_buffer`,
+    `write_done`) are exactly where the token must start travelling to the
+    driver. `writing` currently parks the WHOLE `app_flash` token for an app
+    write; phase 4 should split off just `[physical_address, +length)`.
+    Read "page granularity" under Design questions first.
 
 ## Decisions
 
@@ -176,6 +254,58 @@ what the next phase needs to know)
 - [phase 1] `AppIdAssignerNames<F: Fn(&'static str) -> u32>` became
   `Fn(&str) -> u32`; boards' `fn crc(s: &'static str)` / casts were sed-ed
   (tree-wide, mechanical).
+
+- [phase 2] [two-sections]: accept that the TBF footers (and the accepted
+  credential's bytes) are in the programmable section; documented on
+  `ProcessStandard::flash_app`. A third read-only footers token would cost a
+  third cell + a third split/merge in `create`/`release_flash`, and make the
+  programmable section non-contiguous with the end of the process for no
+  reader: nothing in the kernel reads footers after loading, and
+  `AcceptedCredential` is a copy. The cost of accepting: the credential in
+  flash can be rewritten by the app through the app flash driver, so it only
+  means something until the next reboot's check (which is the real check).
+- [phase 2] [flash-addrs]: three `usize` fields. `flash_start()` still
+  returns a pointer taken from the header token when it is present (the MPU
+  and the entry-point `CapabilityPtr` want provenance), and
+  `ptr::without_provenance(addr)` otherwise.
+- [phase 2] Both process tokens are in `MapCell`s, the read-only one too:
+  it is the only way to get the header's flash back out of a process on
+  removal, because a `ProcessStandard` is never dropped.
+- [phase 2] `ProcessStandard::create` splits the token LAST (right before
+  the struct is written) instead of first, so every earlier error path
+  returns the binary's token whole and no merge is needed; the one later
+  failure takes both tokens back out of the struct's cells and merges them.
+- [phase 3] The pool means "unowned", not "free": it also holds binaries
+  that are installed but not loaded. Free space is found by parsing TBF
+  headers inside pool ranges (padding apps, and everything after the end of
+  the TBF list). See Design questions.
+- [phase 3] Pool size `NUM_PROCS + 3`, not `NUM_PROCS + 1`: the number of
+  maximal unused ranges is at most (tokens out of the pool) + 1, and during
+  a dynamic install the tokens out are up to NUM_PROCS processes + the new
+  app's flash + one range borrowed for a padding-header write.
+- [phase 3] Pool full => the token is dropped (range leaked until reboot)
+  with a debug message; `take` that would need a slot fails cleanly instead
+  (`setup` returns NOMEM). No panic anywhere.
+- [phase 3] The pool storage is a slice in a `MapCell`, owned by the loader
+  (not a board-level object, not const-generic), so neither the loader nor
+  dynamic binary storage grew a const parameter. Pool operations are
+  `pub(crate)`; only construction and `into_programmable` take the
+  capability.
+- [phase 3] One capability struct with two traits per board
+  (`create_capability!(A, B)`) rather than a new constructor argument.
+- [phase 3] Removed processes give their flash back through a new
+  `Process::release_flash(&dyn FlashPoolCapability)` trait method (default
+  `None`), only in `Terminated`/`Faulted`.
+- [phase 3] Padding/erase writes are clipped to their logical target
+  (`min(BUF_LEN, padding_app_length)`, and the end of the app being
+  uninstalled). Upstream writes a full 4096-byte buffer for every 16-byte
+  padding header and erases up to 4095 bytes past the end of an uninstalled
+  app; with tokens those are writes outside the range being held, and the
+  pool refuses them.
+- [phase 3] Placement policy changed slightly from upstream: lowest-address
+  free run that fits (runs of padding apps, or the tail), exact fits allowed,
+  and a spot is skipped if a leftover is too small (< 16 B) for a padding
+  header. Upstream only looked between/after non-padding TBFs.
 
 ## Gotchas
 
@@ -216,6 +346,41 @@ what the next phase needs to know)
   a per-syscall flash borrow -- [split-sections]/[ctx-switch-borrow] must make
   sure `flash_header` is never away while the process can make syscalls (it
   is the read-only token, so that should hold by construction).
+
+- [phase 2] `MapCell::map` takes `FnOnce(&mut T)` and does not run it when
+  empty, so "lend the header or tell the closure it is gone"
+  (`ProcessStandard::with_header_bytes`) needs the same `Option<F>` +
+  `unreachable!()` dance as phase 1's `map_process_name`.
+- [phase 2] Once the header token can be absent, EVERY header accessor needs
+  an answer for "flash is gone": `get_command_permissions` ->
+  `NoPermsAtAll`, name -> "", writeable region -> (0, 0), storage perms ->
+  `None`. They are unreachable in practice (the process is out of the
+  process array) but each is a silent default someone has to choose.
+- [phase 2] `ProcessAddresses::flash_integrity_end` is a `*const u8` in a
+  struct that is otherwise addresses; it is derived from `flash_start()`.
+- [phase 3] `[T; NUM_PROCS + K]` cannot be written in the component's
+  `StaticInput` type (no `generic_const_exprs`); the component got a second
+  const parameter `NUM_POOL`, inferred from what the static macro allocates.
+- [phase 3] `FlashBank<'static>` would have made the pool untestable under
+  Miri without leaks; it has a lifetime parameter only for the tests.
+- [phase 3] The loader has ONE scan cursor shared by boot and runtime
+  loading. `load_new_process_binary` used to overwrite it; with a token in
+  it that would silently drop flash, so it now refuses while a scan is in
+  progress.
+- [phase 3] Upstream bugs/hazards met on the way (not fixed unless noted):
+  `setup()` resets `process_metadata` before checking `state == Idle`;
+  `setup()` returns `Ok` even when the post-padding write failed; a
+  synchronous write error leaves the machine in `State::Fail` forever (and
+  now strands `app_flash` with it); the old scan panicked/failed with zero
+  apps or any `InvalidHeader` object in flash (gone with the rewrite); an
+  `InvalidHeader` object of length 0 looks like it makes the async boot
+  scan loop forever (by reading, not reproduced);
+  `uninstall_with_app_handle` trusted its address argument completely (now:
+  must be in the pool, so a live process can no longer be "uninstalled").
+- [phase 3] `tock_cells::MapCell::map` panics on re-entry with debug
+  assertions and returns `None` without them; the pool and both process
+  tokens are now behind it. No re-entrant use exists today, but a `debug!`
+  of a process name from inside a header borrow would be one.
 
 ## Design questions / feedback
 
@@ -272,3 +437,88 @@ what the next phase needs to know)
   bytes) -- should become private with `with_*` methods.
 - [phase 1] Not addressed: `ProcessBinary::create` returns
   `Err(ProcessBinaryError)` without the token (pre-existing; phase 2/3).
+- [phase 3] "UNUSED" IS TWO THINGS (biggest finding of this phase). The
+  roadmap's pool is "flash no process or binary owns". But a lot of unowned
+  flash is not free: disabled apps, binaries the credential checker
+  rejected, older versions blocked by a newer one, binaries that found no
+  process slot, apps that were unloaded but not uninstalled. They must
+  survive, and must stay where the TBF linked list says they are. Scratch
+  answer: one pool; "free" is decided by reading TBF headers through the
+  pool's tokens (`process_loading.rs::find_space_in_unused_range`). That
+  makes the pool depend on an invariant no type enforces: every pool range
+  starts at a TBF object (or in never-used flash) and holds whole TBF
+  objects -- true only because tokens are split where TBF objects are, and
+  because dynamic storage writes padding headers at its split points. When
+  flash and pool disagree (e.g. between `setup` and `finalize` a stale
+  padding header at the start of the free run still spans the new app) the
+  walk stops and treats the rest as not free. Alternatives: (a) a second
+  owner for installed-but-not-loaded binaries (then "free" is exactly the
+  pool, but the number of tokens is bounded by the number of TBF objects in
+  flash, not by NUM_PROCS); (b) tagged pool entries that only coalesce with
+  the same tag (same bound problem). Either way the roadmap's
+  `NUM_PROCS + 1` bound does not hold, and "padding TBF headers kept
+  consistent" needs to say who checks it.
+- [phase 3] PAGE GRANULARITY vs byte-range tokens ([flash-hil],
+  [send-to-writer]). `NonvolatileToPages` (the nRF boards) read-modify-writes
+  whole pages; a 16-byte padding header at an address that is not
+  page-aligned erases and reprograms a page whose other bytes may belong to
+  a live process next door. "Move the token for the range to the writer"
+  does not cover what the hardware actually touches. Phase 4 needs one of:
+  all app/padding boundaries page-aligned (a TBF placement rule the kernel
+  does not have -- the only rule is `address % app_size == 0`), the driver
+  being given the neighbours' tokens too (so the neighbour cannot run:
+  [split-sections] spreading to unrelated processes), or a statement that
+  rewriting identical bytes is not a write in the model (false on real
+  flash for the duration of the erase).
+- [phase 3] Write sizes: the dynamic storage code wrote more than it meant
+  to (4096 B for a header; erase past the app end). A token-carrying HIL
+  would have turned those into refused writes or, worse, forced callers to
+  take tokens for flash they do not own. The scratch clips them; upstream
+  should probably fix that independently of this roadmap.
+- [phase 3] Process removal. There is exactly one removal path
+  (`Kernel::remove_process_from_active_processes`, used by dynamic unload):
+  it terminates the process and clears the slot. The `ProcessStandard`
+  struct is never dropped and its RAM never reclaimed, so its tokens would
+  be stranded; hence `Process::release_flash` and both tokens in cells. That
+  puts a token-returning method on the public `Process` trait and leaves a
+  zombie struct whose accessors must all tolerate missing flash. A real
+  design wants a teardown that consumes the process (`fn destroy(&'static
+  self) -> ProgrammableFlashToken`, or the kernel owning processes by value)
+  -- the roadmap has "taking `flash_app` away and back" but nothing about
+  taking everything away for good. Processes that merely terminate or fault
+  keep their flash (they can be restarted).
+- [phase 3] Stranded tokens. Before tokens, a stuck state machine cost a
+  struct; now it costs flash until reboot: `State::Fail`, a policy that
+  never calls `check_done`, `check()` failing with no policy, a full pool.
+  Nothing can be done locally (the token is the proof; whoever has it must
+  give it back). Worth a sentence in the roadmap: every asynchronous
+  interface that takes a token needs a cancel/abort that returns it.
+- [phase 3] The scan cursor is an owner the roadmap does not list ("a
+  process binary, a live process, the pool, a checker, or a writer"): at
+  boot it owns all of flash not yet scanned. So is dynamic binary storage
+  between `setup` and `load`: it holds `app_flash` for seconds to minutes
+  (a YMODEM transfer) while no write is in progress -- "writer" in the
+  roadmap reads as the flash driver during one operation.
+- [phase 3] Authority: pool operations are `pub(crate)` because both users
+  are in the kernel crate. An out-of-tree loader or binary store (the
+  `ProcessLoadingAsync` / `DynamicBinaryStore` traits suggest they are meant
+  to exist) cannot take from the pool. Making them `pub` behind
+  `FlashPoolCapability` is easy; deciding whether that one capability
+  should cover "create the pool", "take any unused flash" and "make a
+  read-only token programmable" is the question.
+- [phase 3] Address-keyed pool API. `take(addr, len)` / `with_bytes_at`
+  exist because `DynamicBinaryStore` and the app loader capsule speak
+  addresses and offsets (`app_handle` is literally a flash address handed
+  to userspace-facing code). It works, but every call is a search, and
+  `begin_write` has to guess which token a write belongs to from its
+  address. Phase 4 would be cleaner if `setup` returned, and `write` took,
+  something token-shaped instead.
+- [phase 3] `FlashToken` has no public "same region?" / "contains this
+  address?" query; `addr()`/`end_addr()` were added and
+  `ProcessStandard::return_flash_app` checks by address only.
+- [phase 2] [two-sections] trade-off, for the record: see Decisions. If the
+  footers ever need to be read after load (e.g. re-verification at
+  restart), they are in a token that may be with a writer at that moment.
+- [phase 2] Not done: `ProcessBinary` while a checker has the integrity
+  region still cannot return its flash (`into_flash` gives `None` and leaks
+  the footers) -- same root cause as phase 1's "hole" finding.
