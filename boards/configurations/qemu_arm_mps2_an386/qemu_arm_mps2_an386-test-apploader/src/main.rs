@@ -360,7 +360,10 @@ unsafe fn start() -> (&'static kernel::Kernel, Platform, &'static ChipHw) {
         storage_permissions_policy,
         app_flash,
         app_memory,
-        create_capability!(capabilities::ProcessManagementCapability),
+        create_capability!(
+            capabilities::ProcessManagementCapability,
+            capabilities::FlashPoolCapability
+        ),
     )
     .finalize(components::process_loader_sequential_component_static!(
         ChipHw,

@@ -432,7 +432,10 @@ pub unsafe fn main() {
         storage_permissions_policy,
         app_flash,
         app_memory,
-        create_capability!(capabilities::ProcessManagementCapability),
+        create_capability!(
+            capabilities::ProcessManagementCapability,
+            capabilities::FlashPoolCapability
+        ),
     )
     .finalize(components::process_loader_sequential_component_static!(
         qemu_rv32_virt_lib::ChipHw,

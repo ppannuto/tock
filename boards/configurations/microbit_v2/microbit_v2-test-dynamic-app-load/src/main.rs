@@ -871,7 +871,10 @@ unsafe fn start() -> (
         storage_permissions_policy,
         app_flash_token,
         app_memory_slice,
-        create_capability!(capabilities::ProcessManagementCapability),
+        create_capability!(
+            capabilities::ProcessManagementCapability,
+            capabilities::FlashPoolCapability
+        ),
     )
     .finalize(components::process_loader_sequential_component_static!(
         nrf52833::chip::NRF52<Nrf52833DefaultPeripherals>,

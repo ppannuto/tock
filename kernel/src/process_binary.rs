@@ -133,14 +133,16 @@ pub struct ProcessBinary {
 }
 
 impl ProcessBinary {
+    /// Create a process binary from the TBF in `app_flash_region`.
+    ///
+    /// On error, the token is returned unchanged, so its owner can put it in
+    /// the pool of unused flash.
     pub(crate) fn create(
         app_flash_region: ReadOnlyFlashToken,
         header_length: usize,
         tbf_version: u16,
         require_kernel_version: bool,
-    ) -> Result<Self, ProcessBinaryError> {
-        // The parsed header stores offsets, not borrows, so the flash is only
-        // borrowed while it is parsed and checked.
+    ) -> Result<Self, (ReadOnlyFlashToken, ProcessBinaryError)> {
         let tbf_header = app_flash_region.with_bytes(|app_flash| {
             Self::parse_and_check(
                 app_flash,
@@ -148,7 +150,11 @@ impl ProcessBinary {
                 tbf_version,
                 require_kernel_version,
             )
-        })?;
+        });
+        let tbf_header = match tbf_header {
+            Ok(tbf_header) => tbf_header,
+            Err(e) => return Err((app_flash_region, e)),
+        };
 
         Ok(Self {
             header: tbf_header,
@@ -156,6 +162,19 @@ impl ProcessBinary {
             credential: OptionalCell::empty(),
             integrity_region_taken: false,
         })
+    }
+
+    /// Give up the process binary, and return the token for all of its flash.
+    ///
+    /// Returns `None` (and leaks the footers) if a credential checker still
+    /// holds the integrity region: the rest does not start at a TBF header,
+    /// so it must not go into the pool of unused flash.
+    pub(crate) fn into_flash(self) -> Option<ReadOnlyFlashToken> {
+        if self.integrity_region_taken {
+            None
+        } else {
+            Some(self.flash)
+        }
     }
 
     fn parse_and_check(

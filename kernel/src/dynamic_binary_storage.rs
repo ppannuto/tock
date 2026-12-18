@@ -17,18 +17,16 @@ use crate::deferred_call::{DeferredCall, DeferredCallClient};
 use crate::hil::nonvolatile_storage::{NonvolatileStorage, NonvolatileStorageClient};
 use crate::platform::chip::Chip;
 use crate::process::{ProcessLoadingAsyncClient, ShortId};
+use crate::process_flash::{KernelFlashPoolCapability, ProgrammableFlashToken};
 use crate::process_loading::{
-    PaddingRequirement, ProcessLoadError, SequentialProcessLoaderMachine,
+    PADDING_TBF_HEADER_LENGTH, PaddingRequirement, ProcessLoadError, SequentialProcessLoaderMachine,
 };
 use crate::process_standard::ProcessStandardDebug;
-use crate::utilities::cells::{OptionalCell, TakeCell};
+use crate::utilities::cells::{MapCell, OptionalCell, TakeCell};
 use crate::utilities::leasable_buffer::SubSliceMut;
 
 /// Expected buffer length for storing application binaries.
 pub const BUF_LEN: usize = 4096;
-
-/// The number of bytes in the TBF header for a padding app.
-const PADDING_TBF_HEADER_LENGTH: usize = 16;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum State {
@@ -191,6 +189,21 @@ pub struct SequentialDynamicBinaryStorage<
     unload_client: OptionalCell<&'static dyn DynamicProcessUnloadClient>,
     uninstall_client: OptionalCell<&'static dyn DynamicProcessUninstallClient>,
     process_metadata: OptionalCell<ProcessLoadMetadata>,
+    /// The token for the flash of the app being installed. It is taken out
+    /// of the pool of unused flash in `setup`, and held until the loader
+    /// turns it into a process binary (`load`), or until the install is
+    /// abandoned, when it goes back to the pool. While it is here, nothing
+    /// else can borrow that flash.
+    app_flash: MapCell<ProgrammableFlashToken>,
+    /// The token covering the write that is in progress in the flash
+    /// driver, and whether it is `app_flash` (as opposed to a range taken
+    /// from the pool just for this write, such as for a padding header).
+    ///
+    /// TODO(strict-prov): [flash-hil] [send-to-writer] This token should
+    /// travel to the flash driver with the write (`start_write`) and come
+    /// back in `write_done`. For now it is parked here, which at least keeps
+    /// it away from every borrower for the duration of the write.
+    writing: MapCell<(ProgrammableFlashToken, bool)>,
     state: Cell<State>,
     deferred_call: DeferredCall,
 }
@@ -214,6 +227,8 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
             unload_client: OptionalCell::empty(),
             uninstall_client: OptionalCell::empty(),
             process_metadata: OptionalCell::empty(),
+            app_flash: MapCell::empty(),
+            writing: MapCell::empty(),
             state: Cell::new(State::Idle),
             deferred_call: DeferredCall::new(),
         }
@@ -223,6 +238,50 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
     fn reset_process_loading_metadata(&self) {
         self.state.set(State::Idle);
         self.process_metadata.take();
+        // Whatever the new app's flash holds now, it is unused again. (If a
+        // write to it is still in progress, `end_write` returns it.)
+        if let Some(flash) = self.app_flash.take() {
+            self.loader_driver.return_unused_flash(flash);
+        }
+    }
+
+    /// Get hold of the token for `[address, address + length)` before
+    /// writing it: either the new app's flash, or a range of the pool of
+    /// unused flash. Fails if the range is neither, so this never writes
+    /// flash that a process or process binary owns.
+    fn begin_write(&self, address: usize, length: usize) -> Result<(), ErrorCode> {
+        if self.writing.is_some() {
+            return Err(ErrorCode::BUSY);
+        }
+        let end = address.checked_add(length).ok_or(ErrorCode::INVAL)?;
+        if let Some(token) = self.app_flash.take() {
+            if token.addr() <= address && end <= token.end_addr() {
+                self.writing.put((token, true));
+                return Ok(());
+            }
+            self.app_flash.put(token);
+        }
+        match self.loader_driver.take_unused_flash(address, length) {
+            Some(token) => {
+                self.writing.put((token, false));
+                Ok(())
+            }
+            None => Err(ErrorCode::NOMEM),
+        }
+    }
+
+    /// The write that `begin_write` prepared for is over (or never started):
+    /// put the token back where it came from.
+    fn end_write(&self) {
+        if let Some((token, is_app_flash)) = self.writing.take() {
+            if is_app_flash && self.process_metadata.is_some() && self.app_flash.is_none() {
+                self.app_flash.put(token);
+            } else {
+                // A range borrowed from the pool, or the flash of an install
+                // that was abandoned while this write was in progress.
+                self.loader_driver.return_unused_flash(token);
+            }
+        }
     }
 
     /// This function checks whether the new app will fit in the bounds dictated
@@ -352,14 +411,25 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
             }
         }
 
+        // The token for the range must be out of the pool, and so out of
+        // reach of any borrow, for as long as the write is in progress.
+        if let Err(e) = self.begin_write(physical_address, length) {
+            return Err((e, user_buffer));
+        }
+
         // Take the buffer to write with.
         let buffer = user_buffer.take();
-        // TODO(strict-prov): [unused-flash] [flash-hil] Hold the token for this
-        // range of unused flash while the write is in progress, and derive the
-        // address from it.
+        // TODO(strict-prov): [flash-hil] [send-to-writer] The write still
+        // goes by address through the nonvolatile storage HIL. Instead, split
+        // `[physical_address, +length)` off the token in `self.writing`, move
+        // that to the driver (which derives the address from the token and
+        // calls `start_write`), and get it back in `write_done`.
         self.flash_driver
             .write(buffer, physical_address, length)
-            .map_err(|(e, buf)| (e, SubSliceMut::new(buf)))
+            .map_err(|(e, buf)| {
+                self.end_write();
+                (e, SubSliceMut::new(buf))
+            })
     }
 
     /// Function to generate the padding header to append after the new app.
@@ -399,25 +469,23 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
             }
         });
 
+        // Write the header, and erase what follows it, but never beyond the
+        // padding app itself: what comes after it in flash belongs to
+        // someone else.
+        let write_length = core::cmp::min(BUF_LEN, padding_app_length);
+        if write_length < PADDING_TBF_HEADER_LENGTH {
+            return Err(ErrorCode::NOMEM);
+        }
+
         self.buffer.take().map_or(Err(ErrorCode::BUSY), |buffer| {
-            match self
-                .loader_driver
-                .check_if_within_flash_bounds(offset, PADDING_TBF_HEADER_LENGTH)
-            {
-                true => {
-                    // Write the header only if there are more than 16 bytes.
-                    // available in the flash.
-                    let padding_slice = SubSliceMut::new(buffer);
-                    // padding_slice.slice(..PADDING_TBF_HEADER_LENGTH);
-                    // // We are only writing the header, so 16 bytes is enough.
-                    self.write_buffer(padding_slice, offset)
-                        .map_err(|(e, buf)| {
-                            self.buffer.replace(buf.take());
-                            e
-                        })
-                }
-                false => Err(ErrorCode::NOMEM),
-            }
+            let mut padding_slice = SubSliceMut::new(buffer);
+            padding_slice.slice(..write_length);
+            // `write_buffer` fails if the range is not unused flash.
+            self.write_buffer(padding_slice, offset)
+                .map_err(|(e, buf)| {
+                    self.buffer.replace(buf.take());
+                    e
+                })
         })
     }
 
@@ -436,9 +504,17 @@ impl<'a, 'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: Nonvolatil
             self.process_metadata.set(metadata);
         }
 
+        // Do not erase past the end of the app being uninstalled.
+        let end = self
+            .process_metadata
+            .get()
+            .map_or(0, |metadata| metadata.uninstall_app_end_address);
+        let write_length = core::cmp::min(chunk_size, end.saturating_sub(offset));
+
         // If power cycle happens here
         self.buffer.take().map_or(Err(ErrorCode::BUSY), |buffer| {
-            let erase_chunk = SubSliceMut::new(buffer);
+            let mut erase_chunk = SubSliceMut::new(buffer);
+            erase_chunk.slice(..write_length);
             self.write_buffer(erase_chunk, offset).map_err(|(e, buf)| {
                 self.buffer.replace(buf.take());
                 e
@@ -484,6 +560,9 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
     }
 
     fn write_done(&self, buffer: &'static mut [u8], length: usize) {
+        // TODO(strict-prov): [flash-hil] The token should arrive here from
+        // the driver, after `finish_write`.
+        self.end_write();
         match self.state.get() {
             State::AppWrite => {
                 self.state.set(State::AppWrite);
@@ -617,6 +696,23 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
                     previous_app_end_addr,
                     next_app_start_addr,
                 )) => {
+                    // Take the new app's flash out of the pool of unused
+                    // flash. From here on only this object can reach it.
+                    match self
+                        .loader_driver
+                        .take_unused_flash(new_app_start_address, app_length)
+                    {
+                        Some(flash) => {
+                            self.app_flash.put(flash);
+                        }
+                        None => {
+                            // The pool could not split the range out (it is
+                            // full).
+                            self.reset_process_loading_metadata();
+                            return Err(ErrorCode::NOMEM);
+                        }
+                    }
+
                     if let Some(mut metadata) = self.process_metadata.get() {
                         metadata.new_app_start_addr = new_app_start_address;
                         metadata.new_app_length = app_length;
@@ -801,23 +897,17 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
         // load the process.
         match self.state.get() {
             State::Load => {
-                if let Some(metadata) = self.process_metadata.get() {
-                    let _ = match self.loader_driver.load_new_process_binary(
-                        metadata.new_app_start_addr,
-                        metadata.new_app_length,
-                    ) {
-                        Ok(()) => Ok::<(), ProcessLoadError>(()),
-                        Err(_e) => {
-                            self.reset_process_loading_metadata();
-                            return Err(ErrorCode::FAIL);
-                        }
-                    };
-                } else {
-                    self.reset_process_loading_metadata();
-                    return Err(ErrorCode::FAIL);
-                }
+                // The new app's flash moves to the loader, which makes a
+                // process binary of it (or puts it back in the pool).
+                let result = match self.app_flash.take() {
+                    Some(flash) => self
+                        .loader_driver
+                        .load_new_process_binary(flash)
+                        .or(Err(ErrorCode::FAIL)),
+                    None => Err(ErrorCode::FAIL),
+                };
                 self.reset_process_loading_metadata();
-                Ok(())
+                result
             }
             _ => Err(ErrorCode::INVAL),
         }
@@ -837,22 +927,29 @@ impl<'b, C: Chip + 'static, D: ProcessStandardDebug + 'static, F: NonvolatileSto
             State::Idle => {
                 self.state.set(State::Unload(Err(ErrorCode::BUSY), 0)); // To ensure the state machine knows not to service other apps
 
-                let (result, _app_handle) = match self
-                    .kernel
-                    .remove_process_from_active_processes(app, |proc| {
-                        proc.get_addresses().flash_start
-                    }) {
-                    Ok(id) => {
-                        let res = Ok(());
-                        let handle = id;
+                let (result, _app_handle) =
+                    match self
+                        .kernel
+                        .remove_process_from_active_processes(app, |proc| {
+                            // The process is terminated and out of the process
+                            // array, so it never runs again: its flash is unused,
+                            // which is what lets `uninstall` write it.
+                            if let Some(flash) = proc.release_flash(&KernelFlashPoolCapability) {
+                                self.loader_driver.return_unused_flash(flash);
+                            }
+                            proc.get_addresses().flash_start
+                        }) {
+                        Ok(id) => {
+                            let res = Ok(());
+                            let handle = id;
 
-                        self.state.set(State::Unload(res, handle));
-                        self.deferred_call.set();
+                            self.state.set(State::Unload(res, handle));
+                            self.deferred_call.set();
 
-                        (res, handle)
-                    }
-                    Err(()) => (Err(ErrorCode::INVAL), 0),
-                };
+                            (res, handle)
+                        }
+                        Err(()) => (Err(ErrorCode::INVAL), 0),
+                    };
 
                 result
             }

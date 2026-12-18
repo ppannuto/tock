@@ -501,19 +501,34 @@ pub struct ProcessStandard<'a, C: 'static + Chip, D: 'static + ProcessStandardDe
     /// Pointer to high water mark for process buffers shared through `allow`
     allow_high_water_mark: Cell<*const u8>,
 
-    /// The start of the process's flash: the TBF header and the protected
-    /// region. The process only reads this part.
-    flash_header: ReadOnlyFlashToken,
+    /// The token for the start of the process's flash: the TBF header and
+    /// the protected region. The process only reads this part.
+    ///
+    /// It is in a cell so that the process can give its flash back when it
+    /// is removed (`release_flash`). While the process is live, this token
+    /// never leaves.
+    flash_header: MapCell<ReadOnlyFlashToken>,
 
-    /// The rest of the process's flash, which the process may write through
-    /// the app flash driver.
+    /// The token for the rest of the process's flash, which the process may
+    /// write through the app flash driver. It is absent while a writer has
+    /// it (`take_flash_app` / `return_flash_app`).
     ///
     /// TODO(strict-prov): [appflash-take] The app flash driver should take
     /// this token to write the region, rather than writing by address.
     ///
-    /// This range includes the footers (and so the data of `credential`).
-    /// Nothing in the process reads them after loading.
-    flash_app: ProgrammableFlashToken,
+    /// [two-sections]: this range includes the TBF footers (and so the data
+    /// of `credential`). They are deliberately NOT a third, read-only
+    /// section: nothing in the kernel reads them after loading.
+    flash_app: MapCell<ProgrammableFlashToken>,
+
+    /// [flash-addrs] The process's flash range as plain addresses, for the
+    /// MPU, syscall checks and debug output. These stay valid while a token
+    /// is away. Address of the start of the TBF header.
+    flash_start_addr: usize,
+    /// Address of the end of the protected region, where `flash_app` starts.
+    flash_non_protected_start_addr: usize,
+    /// Address one past the end of the process's flash.
+    flash_end_addr: usize,
 
     /// The parsed TBF header. It stores offsets into `flash_header`, not
     /// borrows; the variable-length fields are borrowed through the token.
@@ -850,6 +865,17 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
         self.state.set(State::Terminated);
     }
 
+    fn release_flash(
+        &self,
+        _cap: &dyn crate::capabilities::FlashPoolCapability,
+    ) -> Option<ProgrammableFlashToken> {
+        // Only a process that cannot run may give up its flash.
+        match self.state.get() {
+            State::Terminated | State::Faulted => self.take_all_flash(),
+            _ => None,
+        }
+    }
+
     fn get_restart_count(&self) -> usize {
         self.restart_count.get()
     }
@@ -880,8 +906,12 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
     }
 
     fn get_command_permissions(&self, driver_num: usize, offset: usize) -> CommandPermissions {
-        self.flash_header
-            .with_bytes(|tbf| self.header.get_command_permissions(tbf, driver_num, offset))
+        // If the header's flash is gone (process removed), nothing is
+        // permitted through the TBF.
+        self.with_header_bytes(|tbf| match tbf {
+            Some(tbf) => self.header.get_command_permissions(tbf, driver_num, offset),
+            None => CommandPermissions::NoPermsAtAll,
+        })
     }
 
     fn get_storage_permissions(&self) -> StoragePermissions {
@@ -893,8 +923,10 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
     }
 
     fn get_writeable_flash_region(&self, region_index: usize) -> (usize, usize) {
-        self.flash_header
-            .with_bytes(|tbf| self.header.get_writeable_flash_region(tbf, region_index))
+        self.with_header_bytes(|tbf| match tbf {
+            Some(tbf) => self.header.get_writeable_flash_region(tbf, region_index),
+            None => (0, 0),
+        })
     }
 
     fn update_stack_start_pointer(&self, stack_pointer: *const u8) {
@@ -1457,8 +1489,11 @@ impl<C: Chip, D: 'static + ProcessStandardDebug> Process for ProcessStandard<'_,
     }
 
     fn with_process_name(&self, f: &mut dyn FnMut(&str)) {
-        self.flash_header
-            .with_bytes(|tbf| f(self.header.get_package_name(tbf).unwrap_or("")))
+        self.with_header_bytes(|tbf| {
+            f(tbf
+                .and_then(|tbf| self.header.get_package_name(tbf))
+                .unwrap_or(""))
+        })
     }
 
     fn get_completion_code(&self) -> Option<Option<u32>> {
@@ -1812,30 +1847,37 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
         storage_permissions_policy: &'static dyn ProcessStandardStoragePermissionsPolicy<C, D>,
         app_id: ShortId,
         index: usize,
-    ) -> Result<(Option<&'static dyn Process>, *mut [u8]), (ProcessLoadError, *mut [u8])> {
+    ) -> Result<
+        (Option<&'static dyn Process>, *mut [u8]),
+        (ProcessLoadError, *mut [u8], Option<ReadOnlyFlashToken>),
+    > {
         let process_ram_requested_size = pb.header.get_minimum_app_ram_size() as usize;
 
-        // Split the process's flash into the TBF header and protected region,
-        // which the process only reads, and the rest, which it may write.
-        // TODO(strict-prov): [unused-flash] Return the flash tokens on error, as
-        // for `remaining_memory`, so that the pool can reclaim them.
+        // The process's flash is split into its two sections only once
+        // nothing else can fail, so that every error path before that can
+        // return the binary's token whole (as for `remaining_memory`), for
+        // the pool of unused flash to reclaim.
         let flash_start = pb.flash.as_ptr();
         let flash_len = pb.flash.len();
-        let (flash_header, flash_app) =
-            match pb.flash.split_at(pb.header.get_protected_size() as usize) {
-                Ok((header, app)) => (header, app.into_programmable()),
-                Err(_) => {
-                    return Err((
-                        ProcessLoadError::BinaryError(ProcessBinaryError::NotEnoughFlash),
-                        remaining_memory,
-                    ));
-                }
-            };
+        let protected_size = pb.header.get_protected_size() as usize;
+        if protected_size > flash_len {
+            return Err((
+                ProcessLoadError::BinaryError(ProcessBinaryError::NotEnoughFlash),
+                remaining_memory,
+                Some(pb.flash),
+            ));
+        }
 
         // Initialize MPU region configuration.
         let mut mpu_config = match chip.mpu().new_config() {
             Some(mpu_config) => mpu_config,
-            None => return Err((ProcessLoadError::MpuConfigurationError, remaining_memory)),
+            None => {
+                return Err((
+                    ProcessLoadError::MpuConfigurationError,
+                    remaining_memory,
+                    Some(pb.flash),
+                ));
+            }
         };
 
         // Allocate MPU region for flash.
@@ -1855,10 +1897,14 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                     "[!] flash={:#010X}-{:#010X} process={:?} - couldn't allocate MPU region for flash",
                     flash_start as usize,
                     flash_start as usize + flash_len - 1,
-                    TbfName(&pb.header, &flash_header)
+                    TbfName(&pb.header, &pb.flash)
                 );
             }
-            return Err((ProcessLoadError::MpuInvalidFlashLength, remaining_memory));
+            return Err((
+                ProcessLoadError::MpuInvalidFlashLength,
+                remaining_memory,
+                Some(pb.flash),
+            ));
         }
 
         // Determine how much space we need in the application's memory space
@@ -1944,6 +1990,7 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                             expected_address,
                         },
                         remaining_memory,
+                        Some(pb.flash),
                     ));
                 } else {
                     // Change the memory range to start where the process requested it.
@@ -1967,6 +2014,7 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                         expected_address,
                     },
                     remaining_memory,
+                    Some(pb.flash),
                 ));
             }
         } else {
@@ -2000,11 +2048,15 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                         "[!] flash={:#010X}-{:#010X} process={:?} - couldn't allocate memory region of size >= {:#X}",
                         flash_start as usize,
                         flash_start as usize + flash_len - 1,
-                        TbfName(&pb.header, &flash_header),
+                        TbfName(&pb.header, &pb.flash),
                         min_total_memory_size
                     );
                 }
-                return Err((ProcessLoadError::NotEnoughMemory, remaining_memory));
+                return Err((
+                    ProcessLoadError::NotEnoughMemory,
+                    remaining_memory,
+                    Some(pb.flash),
+                ));
             }
         };
 
@@ -2037,6 +2089,7 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                         expected_address,
                     },
                     remaining_memory,
+                    Some(pb.flash),
                 ));
             }
         }
@@ -2254,6 +2307,19 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
         let process_uninit: &mut MaybeUninit<ProcessStandard<C, D>> =
             unsafe { &mut *process_struct_memory_location };
 
+        // Split the process's flash into the TBF header and protected region,
+        // which the process only reads, and the rest, which it may write.
+        // This cannot fail (checked at the top).
+        let (flash_header, flash_app) = match pb.flash.split_at(protected_size) {
+            Ok((header, app)) => (header, app.into_programmable_internal()),
+            Err(flash) => {
+                return Err((ProcessLoadError::InternalError, unused_memory, Some(flash)));
+            }
+        };
+        let flash_start_addr = flash_header.addr();
+        let flash_non_protected_start_addr = flash_app.addr();
+        let flash_end_addr = flash_app.end_addr();
+
         // Initialize ALL fields of `ProcessStandard`.
         //
         // SAFETY: These need to be valid and aligned writes. When we create the `MaybeUnint`
@@ -2278,8 +2344,11 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
                 grant_pointers: MapCell::new(grant_pointers),
 
                 credential: pb.credential.get(),
-                flash_header: flash_header,
-                flash_app: flash_app,
+                flash_header: MapCell::new(flash_header),
+                flash_app: MapCell::new(flash_app),
+                flash_start_addr: flash_start_addr,
+                flash_non_protected_start_addr: flash_non_protected_start_addr,
+                flash_end_addr: flash_end_addr,
 
                 stored_state: MapCell::new(Default::default()),
                 state: Cell::new(State::Yielded),
@@ -2344,17 +2413,21 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
             _ => {
                 if config::CONFIG.debug_load_processes {
                     debug!(
-                        "[!] flash={:#010X}-{:#010X} process={:?} - couldn't initialize process",
+                        "[!] flash={:#010X}-{:#010X} process={} - couldn't initialize process",
                         process.flash_start() as usize,
                         process.flash_end() - 1,
-                        TbfName(&process.header, &process.flash_header)
+                        (&*process as &dyn Process).get_process_name()
                     );
                 }
                 // Note that since remaining_memory was split by split_at_mut into
                 // application memory and unused_memory, a failure here will leak
                 // the application memory. Not leaking it requires being able to
                 // reconstitute the original memory slice.
-                return Err((ProcessLoadError::InternalError, unused_memory));
+                return Err((
+                    ProcessLoadError::InternalError,
+                    unused_memory,
+                    process.take_all_flash().map(|t| t.into_read_only()),
+                ));
             }
         }
 
@@ -2416,6 +2489,12 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// it can start running. Assumes the process is not running but is still in
     /// flash and still has its memory region allocated to it.
     fn reset(&self) -> Result<(), ErrorCode> {
+        // The process cannot run without its flash (it was removed, or a
+        // writer has its programmable section).
+        if !self.has_all_flash() {
+            return Err(ErrorCode::FAIL);
+        }
+
         // We need a new process identifier for this process since the restarted
         // version is in effect a new process. This is also necessary to
         // invalidate any stored `ProcessId`s that point to the old version of
@@ -2739,7 +2818,8 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// - `modify_count`: usze. How many modify IDs are valid.
     /// - `modify_ids`: [u32]. The modify IDs.
     pub fn get_tbf_storage_permissions(&self) -> Option<(bool, usize, [u32; 8], usize, [u32; 8])> {
-        self.flash_header.with_bytes(|tbf| {
+        self.with_header_bytes(|tbf| {
+            let tbf = tbf?;
             let read_perms = self.header.get_storage_read_ids(tbf);
             let modify_perms = self.header.get_storage_modify_ids(tbf);
 
@@ -2766,9 +2846,34 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
         self.memory_start.wrapping_add(self.memory_len)
     }
 
-    /// The start address of the flash region allocated for this process.
+    /// Lend the TBF header and protected region to `f`, or `None` if the
+    /// process has given its flash back.
+    fn with_header_bytes<R>(&self, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+        // `MapCell::map` consumes its closure only if the cell is full, so
+        // `f` is threaded through an `Option`.
+        let mut f = Some(f);
+        let r = self.flash_header.map(|token| {
+            let f = f.take();
+            token.with_bytes(|tbf| f.map(|f| f(Some(tbf))))
+        });
+        match (r.flatten(), f) {
+            (Some(r), _) => r,
+            (None, Some(f)) => f(None),
+            // Not reachable: either the closure ran, or `f` is still here.
+            (None, None) => unreachable!(),
+        }
+    }
+
+    /// The start of the flash region allocated for this process, as a
+    /// pointer for the MPU and for deriving the process's entry point. It
+    /// comes from the header's token, so it has provenance for the claimed
+    /// flash region; if the process has given its flash back, it is only an
+    /// address.
     fn flash_start(&self) -> *const u8 {
-        self.flash_header.as_ptr()
+        self.flash_header
+            .map_or(ptr::without_provenance(self.flash_start_addr), |t| {
+                t.as_ptr()
+            })
     }
 
     /// Get the first address of process's flash that isn't protected by the
@@ -2776,20 +2881,62 @@ impl<C: 'static + Chip, D: 'static + ProcessStandardDebug> ProcessStandard<'_, C
     /// potentially other state the kernel is storing on behalf of the process,
     /// and cannot be edited by the process.
     fn flash_non_protected_start(&self) -> usize {
-        self.flash_app.as_ptr().addr()
+        self.flash_non_protected_start_addr
     }
 
     /// The first address after the end of the flash region allocated for this
     /// process.
-    ///
-    /// TODO(strict-prov): [flash-addrs] Once the app flash driver can take
-    /// `flash_app` away, store the process's flash range as plain addresses
-    /// instead, so it is available while the driver holds the token.
     fn flash_end(&self) -> usize {
-        self.flash_app
-            .as_ptr()
-            .addr()
-            .wrapping_add(self.flash_app.len())
+        self.flash_end_addr
+    }
+
+    /// Whether the process holds the tokens for all of its flash. It must
+    /// not run otherwise.
+    fn has_all_flash(&self) -> bool {
+        self.flash_header.is_some() && self.flash_app.is_some()
+    }
+
+    /// Take the token for the programmable section of the process's flash,
+    /// to move it to a writer. The process's flash addresses stay valid.
+    ///
+    /// TODO(strict-prov): [appflash-take] [split-sections] Nothing calls
+    /// this yet. The process must not run until `return_flash_app`; today
+    /// only `reset` checks that.
+    #[allow(dead_code)]
+    pub(crate) fn take_flash_app(&self) -> Option<ProgrammableFlashToken> {
+        self.flash_app.take()
+    }
+
+    /// Give back the token from `take_flash_app`. Returns the token if it is
+    /// not exactly the process's programmable section.
+    #[allow(dead_code)]
+    pub(crate) fn return_flash_app(
+        &self,
+        token: ProgrammableFlashToken,
+    ) -> Result<(), ProgrammableFlashToken> {
+        if self.flash_app.is_some()
+            || token.addr() != self.flash_non_protected_start_addr
+            || token.end_addr() != self.flash_end_addr
+        {
+            // TODO(scratch): this compares addresses only, not the region
+            // root; `FlashToken` has no public way to ask "same region?".
+            return Err(token);
+        }
+        self.flash_app.put(token);
+        Ok(())
+    }
+
+    /// Take both of the process's flash tokens, merged into one. Afterwards
+    /// the process can never run again. Returns `None` if either token is
+    /// away (the other one then stays in the process).
+    fn take_all_flash(&self) -> Option<ProgrammableFlashToken> {
+        if !self.has_all_flash() {
+            return None;
+        }
+        let header = self.flash_header.take()?.into_programmable_internal();
+        let app = self.flash_app.take()?;
+        // Cannot fail: the two were split from one token in `create`.
+        header.merge(app).ok()
     }
 
     /// The lowest address of the grant region for the process.

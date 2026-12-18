@@ -571,6 +571,20 @@ pub trait Process {
     /// `None`.
     fn terminate(&self, completion_code: Option<u32>);
 
+    /// Give up all of the process's flash, as one token, so that it can go
+    /// back to the pool of unused flash. Only a terminated (or faulted)
+    /// process gives up its flash, and it can never be started again
+    /// afterwards. Its flash addresses stay available for debug output.
+    ///
+    /// Returns `None` if the process does not own flash through tokens, is
+    /// still runnable, or part of its flash is with a writer.
+    fn release_flash(
+        &self,
+        _cap: &dyn crate::capabilities::FlashPoolCapability,
+    ) -> Option<crate::process_flash::ProgrammableFlashToken> {
+        None
+    }
+
     /// Get the completion code if the process has previously terminated.
     ///
     /// ## Returns

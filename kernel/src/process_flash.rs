@@ -17,9 +17,13 @@
 //!
 //! A token lends its bytes through [`FlashToken::with_bytes`], only for the
 //! duration of a closure, never as a returned reference, so its owner can
-//! later move the token elsewhere. Until the rest of the kernel borrows flash
-//! through tokens, a few `pub(crate)` escape hatches, marked
-//! `TODO(strict-prov)`, break these rules.
+//! later move the token elsewhere.
+//!
+//! Flash that no process binary or process owns is held in a [`FlashBank`],
+//! as a pool of programmable tokens. Every byte of a claimed region is owned
+//! by exactly one token, and every token is held by exactly one of: the
+//! loader's boot-time scan cursor, a process binary, a process, a credential
+//! checker (transiently), the pool, or a writer.
 //!
 //! A `FlashToken<M>` has one of three modes, exposed as aliases:
 //!
@@ -52,7 +56,9 @@ use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
+use crate::capabilities::FlashPoolCapability;
 use crate::platform::dma_fence::DmaFence;
+use crate::utilities::cells::MapCell;
 
 /// The modes of a [`FlashToken`]. The types are public, so they may appear in
 /// the public aliases, but this module is private, so code outside the kernel
@@ -80,7 +86,7 @@ use mode::{Borrowable, Programmable, ReadOnly, Writing};
 /// `Programmable`, or `Writing`.
 pub struct FlashToken<M> {
     // Every token's range lies within the claimed region, and no two tokens
-    // own the same byte, except as `alias` allows. Every struct literal in
+    // own the same byte. Every struct literal in
     // this module must uphold this; `with_bytes` relies on it.
     /// The start of the claimed region, with provenance for all of it.
     root: NonNull<UnsafeCell<u8>>,
@@ -113,6 +119,16 @@ impl<M> FlashToken<M> {
             .wrapping_add(self.start)
             .cast_const()
             .cast()
+    }
+
+    /// Return the address of the start of the token's range.
+    pub fn addr(&self) -> usize {
+        self.as_ptr().addr()
+    }
+
+    /// Return the address one past the end of the token's range.
+    pub fn end_addr(&self) -> usize {
+        self.addr() + self.len
     }
 
     /// Return the length of the token's range in bytes.
@@ -211,9 +227,8 @@ impl<M: Borrowable> FlashToken<M> {
         // - The range lies within the claimed region, which is itself a valid
         //   slice, so its length is at most `isize::MAX`.
         // - Nothing writes the range while the slice lives: this token is the
-        //   only one for it (or the caller of `alias` ensures nothing writes
-        //   it), it is not a `WritingFlashToken`, and the borrow of `self`
-        //   keeps it from being converted into one.
+        //   only one for it, it is not a `WritingFlashToken`, and the borrow
+        //   of `self` keeps it from being converted into one.
         f(unsafe { core::slice::from_raw_parts(self.as_ptr(), self.len) })
     }
 }
@@ -239,31 +254,20 @@ impl FlashToken<ReadOnly> {
 
     /// Convert the token into one that may be moved to a writer.
     ///
-    /// TODO(strict-prov): [into-programmable] This is `pub(crate)` because the
-    /// kernel is its only caller. Outside the kernel, it will need a
-    /// capability.
-    pub(crate) fn into_programmable(self) -> ProgrammableFlashToken {
+    /// This grants the authority to have the range rewritten, so it needs
+    /// the same capability as creating the pool of unused flash.
+    pub fn into_programmable(self, _cap: &dyn FlashPoolCapability) -> ProgrammableFlashToken {
+        self.into_programmable_internal()
+    }
+
+    /// As `into_programmable`, for the kernel itself.
+    pub(crate) fn into_programmable_internal(self) -> ProgrammableFlashToken {
         FlashToken {
             root: self.root,
             start: self.start,
             len: self.len,
             _mode: PhantomData,
         }
-    }
-
-    /// Create a second token for the same range.
-    ///
-    /// TODO(strict-prov): [unused-flash] Dynamic process loading reads all of
-    /// flash, and takes new process binaries out of it, through such a
-    /// second token. Remove this once the unused flash is held in a pool.
-    ///
-    /// # Safety
-    ///
-    /// Nothing may write any part of the range while it is borrowed through
-    /// [`with_bytes`](FlashToken::with_bytes) on this token, the returned
-    /// token, or any token derived from either.
-    pub(crate) unsafe fn alias(&self) -> Self {
-        FlashToken { ..*self }
     }
 
     /// Create a token for flash given as a shared slice.
@@ -355,8 +359,238 @@ impl FlashToken<Writing> {
     }
 }
 
+/// The kernel's own [`FlashPoolCapability`], for kernel code that moves flash
+/// between processes and the pool.
+pub(crate) struct KernelFlashPoolCapability;
+
+// SAFETY: Only the kernel crate, which is trusted, can name this type.
+unsafe impl FlashPoolCapability for KernelFlashPoolCapability {}
+
+/// Put `token` into the pool `slots`, merging it with the ranges adjacent to
+/// it. Returns the token if the pool is full.
+fn pool_insert(
+    slots: &mut [Option<ProgrammableFlashToken>],
+    token: ProgrammableFlashToken,
+) -> Result<(), ProgrammableFlashToken> {
+    if token.is_empty() {
+        // Owns no bytes, so nothing is lost.
+        return Ok(());
+    }
+    let mut token = token;
+    // The range that ends where this one starts.
+    for slot in slots.iter_mut() {
+        if slot
+            .as_ref()
+            .is_some_and(|t| t.root == token.root && t.start + t.len == token.start)
+        {
+            if let Some(prev) = slot.take() {
+                token = match prev.merge(token) {
+                    Ok(merged) => merged,
+                    Err((prev, token)) => {
+                        *slot = Some(prev);
+                        token
+                    }
+                };
+            }
+            break;
+        }
+    }
+    // The range that starts where this one ends.
+    for slot in slots.iter_mut() {
+        if slot
+            .as_ref()
+            .is_some_and(|t| t.root == token.root && token.start + token.len == t.start)
+        {
+            if let Some(next) = slot.take() {
+                token = match token.merge(next) {
+                    Ok(merged) => merged,
+                    Err((token, next)) => {
+                        *slot = Some(next);
+                        token
+                    }
+                };
+            }
+            break;
+        }
+    }
+    match slots.iter_mut().find(|slot| slot.is_none()) {
+        Some(slot) => {
+            *slot = Some(token);
+            Ok(())
+        }
+        None => Err(token),
+    }
+}
+
+/// Take the token for exactly `[addr, addr + len)` out of the pool `slots`.
+/// The range must lie within one range of the pool; what is left of that
+/// range stays in the pool. Returns `None`, and leaves the pool unchanged, if
+/// the range is not in the pool, or if splitting it needs a slot and the pool
+/// is full.
+fn pool_take(
+    slots: &mut [Option<ProgrammableFlashToken>],
+    addr: usize,
+    len: usize,
+) -> Option<ProgrammableFlashToken> {
+    if len == 0 {
+        return None;
+    }
+    let end = addr.checked_add(len)?;
+    let index = slots.iter().position(|slot| {
+        slot.as_ref()
+            .is_some_and(|t| t.addr() <= addr && end <= t.end_addr())
+    })?;
+    let (front_len, back_len) = {
+        let t = slots[index].as_ref()?;
+        (addr - t.addr(), t.end_addr() - end)
+    };
+    if front_len > 0 && back_len > 0 && !slots.iter().any(|slot| slot.is_none()) {
+        return None;
+    }
+    let token = slots[index].take()?;
+    // Neither split can fail, given the checks above. If one does, put back
+    // what we have.
+    let (front, rest) = match token.split_at(front_len) {
+        Ok(parts) => parts,
+        Err(token) => {
+            slots[index] = Some(token);
+            return None;
+        }
+    };
+    let (mid, back) = match rest.split_at(len) {
+        Ok(parts) => parts,
+        Err(rest) => {
+            slots[index] = front.merge(rest).ok();
+            return None;
+        }
+    };
+    if !front.is_empty() {
+        slots[index] = Some(front);
+    }
+    if !back.is_empty() {
+        if let Some(slot) = slots.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(back);
+        }
+    }
+    Some(mid)
+}
+
+/// The unused flash of one claimed region ("bank") of application flash.
+///
+/// The bank owns, as a pool of programmable tokens, all flash of the region
+/// that is not owned by a process binary, a process, or a writer. Adjacent
+/// ranges in the pool are merged, so the pool needs one slot per maximal
+/// unused range: at most one more than the number of tokens that are out of
+/// the pool.
+///
+/// The bank also remembers the bounds of the whole region, as plain
+/// addresses.
+pub struct FlashBank<'a> {
+    /// The root of the claimed region. Only compared, never dereferenced.
+    root: NonNull<UnsafeCell<u8>>,
+    /// The address of the start of the bank.
+    start: usize,
+    /// The length of the bank in bytes.
+    len: usize,
+    pool: MapCell<&'a mut [Option<ProgrammableFlashToken>]>,
+}
+
+impl<'a> FlashBank<'a> {
+    /// Create an empty pool for the claimed region that `region` covers.
+    ///
+    /// `region` itself is not moved into the pool: at boot, the loader walks
+    /// it, and puts everything that is not a process binary into the pool.
+    ///
+    /// The pool hands out programmable tokens, so creating it needs a
+    /// capability.
+    pub fn new(
+        region: &ReadOnlyFlashToken,
+        slots: &'a mut [Option<ProgrammableFlashToken>],
+        _cap: &dyn FlashPoolCapability,
+    ) -> Self {
+        for slot in slots.iter_mut() {
+            *slot = None;
+        }
+        Self {
+            root: region.root,
+            start: region.addr(),
+            len: region.len(),
+            pool: MapCell::new(slots),
+        }
+    }
+
+    /// The address of the start of the bank.
+    pub fn start_addr(&self) -> usize {
+        self.start
+    }
+
+    /// The address one past the end of the bank.
+    pub fn end_addr(&self) -> usize {
+        self.start + self.len
+    }
+
+    /// Put a range of unused flash into the pool.
+    ///
+    /// Returns the token if it is from another claimed region, or if the
+    /// pool is full.
+    pub(crate) fn insert(
+        &self,
+        token: ProgrammableFlashToken,
+    ) -> Result<(), ProgrammableFlashToken> {
+        if token.root != self.root {
+            return Err(token);
+        }
+        let mut token = Some(token);
+        self.pool.map(|slots| {
+            if let Some(t) = token.take() {
+                token = pool_insert(slots, t).err();
+            }
+        });
+        match token {
+            None => Ok(()),
+            Some(token) => Err(token),
+        }
+    }
+
+    /// Take the token for exactly `[addr, addr + len)` out of the pool. See
+    /// `pool_take`.
+    pub(crate) fn take(&self, addr: usize, len: usize) -> Option<ProgrammableFlashToken> {
+        self.pool.and_then(|slots| pool_take(slots, addr, len))
+    }
+
+    /// Lend `[addr, addr + len)` to `f`, if one range of the pool covers it.
+    pub(crate) fn with_bytes_at<R>(
+        &self,
+        addr: usize,
+        len: usize,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        let end = addr.checked_add(len)?;
+        self.pool.and_then(|slots| {
+            let token = slots
+                .iter()
+                .flatten()
+                .find(|t| t.addr() <= addr && end <= t.end_addr())?;
+            let offset = addr - token.addr();
+            token.with_bytes(|bytes| bytes.get(offset..offset + len).map(f))
+        })
+    }
+
+    /// Lend each range of the pool to `f`, with its address. The order is
+    /// arbitrary.
+    pub(crate) fn for_each_range(&self, mut f: impl FnMut(usize, &[u8])) {
+        self.pool.map(|slots| {
+            for token in slots.iter().flatten() {
+                token.with_bytes(|bytes| f(token.addr(), bytes));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod miri_tests {
+    extern crate std;
+
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -431,8 +665,7 @@ mod miri_tests {
         assert_eq!(acquires.load(Ordering::Relaxed), 0);
 
         assert!(offset < writing.len());
-        // SAFETY: `offset` is within the range, which only `writing` covers,
-        // or which is not borrowed if the token was aliased.
+        // SAFETY: `offset` is within the range, which only `writing` covers.
         unsafe { writing.as_mut_ptr().add(offset).write_volatile(value) };
 
         // SAFETY: The write above is complete, and its pointer is gone. Both
@@ -501,7 +734,7 @@ mod miri_tests {
 
         // Write one range while the other is borrowed.
         let app = header.with_bytes(|bytes| {
-            let app = write(app.into_programmable(), 1, 0xAA);
+            let app = write(app.into_programmable_internal(), 1, 0xAA);
             assert_eq!(bytes, [0, 1, 2]);
             app
         });
@@ -509,17 +742,6 @@ mod miri_tests {
 
         let all = header.merge(app.into_read_only()).ok().unwrap();
         all.with_bytes(|bytes| assert_eq!(bytes, [0, 1, 2, 3, 0xAA, 5, 6, 7]));
-    }
-
-    #[test]
-    fn alias_permits_writes_between_borrows() {
-        let token = new_region!();
-        // SAFETY: The write below happens while neither token is borrowed.
-        let alias = unsafe { token.alias() };
-
-        alias.with_bytes(|bytes| assert_eq!(bytes[4], 4));
-        write(token.into_programmable(), 4, 0xAA);
-        alias.with_bytes(|bytes| assert_eq!(bytes[4], 0xAA));
     }
 
     #[test]
@@ -552,7 +774,183 @@ mod miri_tests {
         token.with_bytes(|bytes| assert_eq!(bytes, [0, 1, 2, 3, 4, 5, 6, 7]));
 
         // The merged token still has provenance to be written as a whole.
-        let token = write(token.into_programmable(), 1, 0xAA);
+        let token = write(token.into_programmable_internal(), 1, 0xAA);
         token.with_bytes(|bytes| assert_eq!(bytes[..3], [0, 0xAA, 2]));
+    }
+
+    struct Cap;
+    // SAFETY: Test-only capability.
+    unsafe impl FlashPoolCapability for Cap {}
+
+    /// The ranges in a pool as `(offset, len)`, sorted, given the region base.
+    fn ranges(bank: &FlashBank, base: usize) -> std::vec::Vec<(usize, usize)> {
+        let mut v = std::vec::Vec::new();
+        bank.for_each_range(|addr, bytes| v.push((addr - base, bytes.len())));
+        v.sort();
+        v
+    }
+
+    /// Split a region token into `n` programmable tokens of `LEN / n` bytes.
+    fn pieces(token: ReadOnlyFlashToken, n: usize) -> std::vec::Vec<ProgrammableFlashToken> {
+        let mut v = std::vec::Vec::new();
+        let mut rest = token.into_programmable(&Cap);
+        for _ in 0..n - 1 {
+            let (a, b) = rest.split_at(LEN / n).ok().unwrap();
+            v.push(a);
+            rest = b;
+        }
+        v.push(rest);
+        v
+    }
+
+    #[test]
+    fn pool_insert_coalesces() {
+        let region = new_region!();
+        let base = region.addr();
+        let mut slots = [const { None }; 3];
+        let bank = FlashBank::new(&region, &mut slots, &Cap);
+        assert_eq!((bank.start_addr(), bank.end_addr()), (base, base + LEN));
+
+        let mut p = pieces(region, 4); // [0,2) [2,4) [4,6) [6,8)
+        let (p3, p2, p1, p0) = (
+            p.pop().unwrap(),
+            p.pop().unwrap(),
+            p.pop().unwrap(),
+            p.pop().unwrap(),
+        );
+        // Not adjacent: two entries.
+        assert!(bank.insert(p0).is_ok());
+        assert!(bank.insert(p2).is_ok());
+        assert_eq!(ranges(&bank, base), [(0, 2), (4, 2)]);
+        // Fills the hole: merges with both neighbors into one entry.
+        assert!(bank.insert(p1).is_ok());
+        assert_eq!(ranges(&bank, base), [(0, 6)]);
+        // Merges with a predecessor only.
+        assert!(bank.insert(p3).is_ok());
+        assert_eq!(ranges(&bank, base), [(0, 8)]);
+
+        // The merged token lends, and can be written, as a whole.
+        assert_eq!(
+            bank.with_bytes_at(base + 1, 6, |b| b == [1, 2, 3, 4, 5, 6]),
+            Some(true)
+        );
+        let all = bank.take(base, LEN).unwrap();
+        let all = write(all, 7, 0xAA);
+        all.with_bytes(|b| assert_eq!(b, [0, 1, 2, 3, 4, 5, 6, 0xAA]));
+        assert_eq!(ranges(&bank, base), []);
+        // An empty token is accepted and takes no slot.
+        let (empty, all) = all.split_at(0).ok().unwrap();
+        assert!(bank.insert(empty).is_ok());
+        assert_eq!(ranges(&bank, base), []);
+        assert!(bank.insert(all).is_ok());
+    }
+
+    #[test]
+    fn pool_take_splits() {
+        let region = new_region!();
+        let base = region.addr();
+        let mut slots = [const { None }; 3];
+        let bank = FlashBank::new(&region, &mut slots, &Cap);
+        assert!(bank.insert(region.into_programmable(&Cap)).is_ok());
+
+        // Not in the pool at all, empty, overflowing.
+        assert!(bank.take(base + 4, 5).is_none());
+        assert!(bank.take(base, 0).is_none());
+        assert!(bank.take(usize::MAX, 2).is_none());
+        assert!(bank.with_bytes_at(base + 7, 2, |_| ()).is_none());
+
+        // From the middle: leaves two ranges.
+        let mid = bank.take(base + 2, 3).unwrap();
+        mid.with_bytes(|b| assert_eq!(b, [2, 3, 4]));
+        assert_eq!(ranges(&bank, base), [(0, 2), (5, 3)]);
+        // A range that is out of the pool cannot be borrowed or taken through
+        // it, even partially.
+        assert!(bank.with_bytes_at(base + 1, 2, |_| ()).is_none());
+        assert!(bank.take(base + 4, 2).is_none());
+        // From the front and from the back of a range: no new entries.
+        let front = bank.take(base, 1).unwrap();
+        let back = bank.take(base + 7, 1).unwrap();
+        assert_eq!(ranges(&bank, base), [(1, 1), (5, 2)]);
+        // A whole range.
+        let whole = bank.take(base + 1, 1).unwrap();
+        assert_eq!(ranges(&bank, base), [(5, 2)]);
+
+        // While `mid` is with a writer, the rest of the pool can be borrowed.
+        let mid = bank
+            .with_bytes_at(base + 5, 2, |b| {
+                let mid = write(mid, 0, 0xAA);
+                assert_eq!(b, [5, 6]);
+                mid
+            })
+            .unwrap();
+
+        for t in [mid, front, back, whole] {
+            assert!(bank.insert(t).is_ok());
+        }
+        assert_eq!(ranges(&bank, base), [(0, 8)]);
+        assert_eq!(bank.with_bytes_at(base + 2, 1, |b| b[0]), Some(0xAA));
+    }
+
+    #[test]
+    fn pool_full() {
+        let region = new_region!();
+        let base = region.addr();
+        let mut slots = [const { None }; 2];
+        let bank = FlashBank::new(&region, &mut slots, &Cap);
+
+        let mut p = pieces(region, 8); // one byte each
+        let mut next = || p.remove(0);
+        let (b0, b1, b2, b3, b4, b5, b6, b7) = (
+            next(),
+            next(),
+            next(),
+            next(),
+            next(),
+            next(),
+            next(),
+            next(),
+        );
+        assert!(bank.insert(b0).is_ok());
+        assert!(bank.insert(b2).is_ok());
+        // Full, and not adjacent to anything: handed back.
+        let b4 = bank.insert(b4).err().unwrap();
+        assert_eq!(b4.len(), 1);
+        assert_eq!(ranges(&bank, base), [(0, 1), (2, 1)]);
+        // Full, but adjacent: merging needs no slot (and here frees one).
+        assert!(bank.insert(b3).is_ok());
+        assert!(bank.insert(b1).is_ok());
+        assert_eq!(ranges(&bank, base), [(0, 4)]);
+        assert!(bank.insert(b6).is_ok());
+        assert_eq!(ranges(&bank, base), [(0, 4), (6, 1)]);
+
+        // Taking from the middle of a range needs a slot: refused, and the
+        // pool is unchanged. Taking from an end still works.
+        assert!(bank.take(base + 1, 1).is_none());
+        assert_eq!(ranges(&bank, base), [(0, 4), (6, 1)]);
+        let b3 = bank.take(base + 3, 1).unwrap();
+        assert_eq!(ranges(&bank, base), [(0, 3), (6, 1)]);
+
+        for t in [b3, b4, b5, b7] {
+            assert!(bank.insert(t).is_ok());
+        }
+        assert_eq!(ranges(&bank, base), [(0, 8)]);
+    }
+
+    #[test]
+    fn pool_rejects_other_region() {
+        let region = new_region!();
+        let other = new_region!();
+        let base = region.addr();
+        let mut slots = [const { None }; 2];
+        let bank = FlashBank::new(&region, &mut slots, &Cap);
+
+        let other = bank.insert(other.into_programmable(&Cap)).err().unwrap();
+        assert_eq!(other.len(), LEN);
+        assert_eq!(ranges(&bank, base), []);
+        // Nor can the other region be reached through this bank by address.
+        assert!(bank.take(other.addr(), 1).is_none());
+        assert!(bank.with_bytes_at(other.addr(), 1, |_| ()).is_none());
+        assert!(bank.insert(region.into_programmable(&Cap)).is_ok());
+        assert_eq!(ranges(&bank, base), [(0, 8)]);
     }
 }

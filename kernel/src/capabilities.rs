@@ -59,6 +59,16 @@
 /// Capabilities can only be created in trusted crates that can use `unsafe`.
 pub unsafe trait ProcessManagementCapability {}
 
+/// The `FlashPoolCapability` allows the holder to create the pool of unused
+/// application flash ([`FlashBank`](crate::process_flash::FlashBank)), and to
+/// convert a read-only flash token into a programmable one. Both give the
+/// authority to have application flash rewritten.
+///
+/// # Safety
+///
+/// Capabilities can only be created in trusted crates that can use `unsafe`.
+pub unsafe trait FlashPoolCapability {}
+
 /// The `ProcessStartCapability` allows the holder to start a process.
 ///
 /// This is controlled and separate from `ProcessManagementCapability`

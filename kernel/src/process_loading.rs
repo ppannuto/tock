@@ -14,7 +14,7 @@
 
 use core::fmt;
 
-use crate::capabilities::ProcessManagementCapability;
+use crate::capabilities::{FlashPoolCapability, ProcessManagementCapability};
 use crate::config;
 use crate::debug;
 use crate::deferred_call::{DeferredCall, DeferredCallClient};
@@ -24,7 +24,7 @@ use crate::process::{Process, ShortId};
 use crate::process_binary::{ProcessBinary, ProcessBinaryError};
 use crate::process_checker::AcceptedCredential;
 use crate::process_checker::{AppIdPolicy, ProcessCheckError, ProcessCheckerMachine};
-use crate::process_flash::ReadOnlyFlashToken;
+use crate::process_flash::{FlashBank, ProgrammableFlashToken, ReadOnlyFlashToken};
 use crate::process_policies::ProcessFaultPolicy;
 use crate::process_policies::ProcessStandardStoragePermissionsPolicy;
 use crate::process_standard::ProcessStandard;
@@ -244,7 +244,12 @@ fn load_processes_from_flash<C: Chip, D: ProcessStandardDebug + 'static>(
                                     }
                                 }
                             }
-                            Err((new_mem, err)) => {
+                            // There is no pool of unused flash on boards
+                            // that load processes synchronously: the flash
+                            // of a binary that does not load is dropped
+                            // (leaked), like everything else in flash that
+                            // is not a process.
+                            Err((new_mem, _flash, err)) => {
                                 remaining_memory = new_mem;
                                 if config::CONFIG.debug_load_processes {
                                     debug!("Processes load error: {:?}.", err);
@@ -252,7 +257,7 @@ fn load_processes_from_flash<C: Chip, D: ProcessStandardDebug + 'static>(
                             }
                         }
                     }
-                    Err((new_flash, err)) => {
+                    Err((new_flash, _rejected_flash, err)) => {
                         remaining_flash = new_flash;
                         match err {
                             ProcessBinaryError::NotEnoughFlash
@@ -300,10 +305,18 @@ fn load_processes_from_flash<C: Chip, D: ProcessStandardDebug + 'static>(
 /// `ProcessBinary` object if the process is viable to run on this kernel.
 ///
 /// Returns the rest of `flash`, after this process binary, along with the
-/// result.
+/// result. On error, also returns the token for the TBF object that was
+/// skipped, if one was split off (otherwise it is still part of the rest).
 fn discover_process_binary(
     flash: ReadOnlyFlashToken,
-) -> Result<(ReadOnlyFlashToken, ProcessBinary), (ReadOnlyFlashToken, ProcessBinaryError)> {
+) -> Result<
+    (ReadOnlyFlashToken, ProcessBinary),
+    (
+        ReadOnlyFlashToken,
+        Option<ReadOnlyFlashToken>,
+        ProcessBinaryError,
+    ),
+> {
     if config::CONFIG.debug_load_processes {
         debug!(
             "Looking for process binary in flash={:#010X}-{:#010X}",
@@ -321,7 +334,7 @@ fn discover_process_binary(
         flash.with_bytes(|bytes| bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()));
     let header = match header {
         Some(header) => header,
-        None => return Err((flash, ProcessBinaryError::NotEnoughFlash)),
+        None => return Err((flash, None, ProcessBinaryError::NotEnoughFlash)),
     };
 
     let (version, header_length, app_length) =
@@ -337,7 +350,7 @@ fn discover_process_binary(
                 // header we started to parse is intentionally invalid to signal
                 // the end of apps. This is ok and just means we have finished
                 // loading apps.
-                return Err((flash, ProcessBinaryError::TbfHeaderNotFound));
+                return Err((flash, None, ProcessBinaryError::TbfHeaderNotFound));
             }
         };
 
@@ -347,12 +360,12 @@ fn discover_process_binary(
     // back-to-back in flash.
     let (app_flash, remaining_flash) = match flash.split_at(app_length as usize) {
         Ok(regions) => regions,
-        Err(flash) => return Err((flash, ProcessBinaryError::NotEnoughFlash)),
+        Err(flash) => return Err((flash, None, ProcessBinaryError::NotEnoughFlash)),
     };
 
     match ProcessBinary::create(app_flash, header_length as usize, version, true) {
         Ok(pb) => Ok((remaining_flash, pb)),
-        Err(e) => Err((remaining_flash, e)),
+        Err((app_flash, e)) => Err((remaining_flash, Some(app_flash), e)),
     }
 }
 
@@ -370,7 +383,10 @@ fn load_process<C: Chip, D: ProcessStandardDebug>(
     index: usize,
     fault_policy: &'static dyn ProcessFaultPolicy,
     storage_policy: &'static dyn ProcessStandardStoragePermissionsPolicy<C, D>,
-) -> Result<(*mut [u8], Option<&'static dyn Process>), (*mut [u8], ProcessLoadError)> {
+) -> Result<
+    (*mut [u8], Option<&'static dyn Process>),
+    (*mut [u8], Option<ReadOnlyFlashToken>, ProcessLoadError),
+> {
     if config::CONFIG.debug_load_processes {
         debug!(
             "Loading: process flash={:#010X}-{:#010X} ram={:#010X}-{:#010X}",
@@ -408,7 +424,7 @@ fn load_process<C: Chip, D: ProcessStandardDebug>(
             app_id,
             index,
         )
-        .map_err(|(e, memory)| (memory, e))?
+        .map_err(|(e, memory, flash)| (memory, flash, e))?
     };
 
     process_option.map(|process| {
@@ -488,6 +504,9 @@ enum SequentialProcessLoaderMachineRunMode {
     RuntimeMode,
 }
 
+/// The number of bytes in the TBF header for a padding app.
+pub(crate) const PADDING_TBF_HEADER_LENGTH: usize = 16;
+
 /// Enum to hold the padding requirements for a new application.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum PaddingRequirement {
@@ -496,6 +515,129 @@ pub enum PaddingRequirement {
     PrePad,
     PostPad,
     PreAndPostPad,
+}
+
+/// Helper function to find the next potential aligned address for the
+/// new app with size `app_length` assuming Cortex-M alignment rules.
+///
+/// A zero-length app has no alignment requirement, so `address` is
+/// returned as is rather than dividing by zero.
+fn find_next_cortex_m_aligned_address(address: usize, app_length: usize) -> usize {
+    match address.checked_rem(app_length) {
+        None | Some(0) => address,
+        Some(remaining) => address + (app_length - remaining),
+    }
+}
+
+/// Consider placing a new app of `app_size` bytes in the free run
+/// `[run_start, run_end)` of unused flash, and record the placement in
+/// `best` if it is at a lower address than the one already there.
+///
+/// `list_continues` is whether a TBF object follows the run in flash, in
+/// which case anything left of the run after the new app must become a
+/// padding app, to keep the linked list of TBF objects intact.
+fn consider_free_run(
+    best: &mut Option<(usize, PaddingRequirement, usize, usize)>,
+    run_start: usize,
+    run_end: usize,
+    list_continues: bool,
+    app_size: usize,
+) {
+    let address = find_next_cortex_m_aligned_address(run_start, app_size);
+    let Some(end) = address.checked_add(app_size) else {
+        return;
+    };
+    if end > run_end {
+        return;
+    }
+    let pre_pad = address - run_start;
+    let post_pad = if list_continues { run_end - end } else { 0 };
+    // A padding app needs room for its header.
+    if (pre_pad > 0 && pre_pad < PADDING_TBF_HEADER_LENGTH)
+        || (post_pad > 0 && post_pad < PADDING_TBF_HEADER_LENGTH)
+    {
+        return;
+    }
+    let padding_requirement = match (pre_pad > 0, post_pad > 0) {
+        (false, false) => PaddingRequirement::None,
+        (true, false) => PaddingRequirement::PrePad,
+        (false, true) => PaddingRequirement::PostPad,
+        (true, true) => PaddingRequirement::PreAndPostPad,
+    };
+    if best.is_none_or(|(best_address, _, _, _)| address < best_address) {
+        *best = Some((address, padding_requirement, run_start, run_end));
+    }
+}
+
+/// Walk the TBF objects in one range of the pool of unused flash, at
+/// address `base`, looking for free runs: adjacent padding apps, and the
+/// never-used flash after the last TBF object.
+///
+/// This relies on the pool's ranges starting at a TBF object (or in
+/// never-used flash) and holding whole TBF objects. That holds because
+/// tokens are only split where the loader found TBF objects at boot, or
+/// where dynamic binary storage writes (padding) TBF headers. TBF objects
+/// that are not padding are binaries that are installed but not loaded
+/// (disabled, rejected, superseded): unowned, so in the pool, but not
+/// free.
+fn find_space_in_unused_range(
+    base: usize,
+    bytes: &[u8],
+    bank_end: usize,
+    app_size: usize,
+    best: &mut Option<(usize, PaddingRequirement, usize, usize)>,
+) {
+    let mut offset = 0;
+    // The offset where the current run of padding apps started.
+    let mut run: Option<usize> = None;
+    loop {
+        let header: Option<&[u8; 8]> = bytes
+            .get(offset..offset + 8)
+            .and_then(|slice| slice.try_into().ok());
+        let (is_padding, length) = match header.map(tock_tbf::parse::parse_tbf_header_lengths) {
+            Some(Ok((_version, header_length, length))) => (
+                header_length as usize == PADDING_TBF_HEADER_LENGTH,
+                length as usize,
+            ),
+            Some(Err(tock_tbf::types::InitialTbfParseError::InvalidHeader(length))) => {
+                (false, length as usize)
+            }
+            Some(Err(tock_tbf::types::InitialTbfParseError::UnableToParse)) | None => {
+                // The linked list of TBF objects ends here, so the rest
+                // of this range has never been used, or was erased.
+                let start = run.unwrap_or(offset);
+                if start < bytes.len() {
+                    let end = base + bytes.len();
+                    consider_free_run(best, base + start, end, end != bank_end, app_size);
+                }
+                return;
+            }
+        };
+        let end = match offset.checked_add(length) {
+            Some(end) if length >= 8 && end <= bytes.len() => end,
+            _ => {
+                // This object does not fit in the range: the padding
+                // headers in flash and the pool disagree. Do not touch
+                // anything from here on.
+                if let Some(start) = run {
+                    consider_free_run(best, base + start, base + offset, true, app_size);
+                }
+                return;
+            }
+        };
+        if is_padding {
+            run.get_or_insert(offset);
+        } else if let Some(start) = run.take() {
+            consider_free_run(best, base + start, base + offset, true, app_size);
+        }
+        offset = end;
+        if offset == bytes.len() {
+            if let Some(start) = run {
+                consider_free_run(best, base + start, base + offset, true, app_size);
+            }
+            return;
+        }
+    }
 }
 
 /// A machine for loading processes stored sequentially in a region of flash.
@@ -514,14 +656,13 @@ pub struct SequentialProcessLoaderMachine<'a, C: Chip + 'static, D: ProcessStand
     checker: &'static ProcessCheckerMachine,
     /// Array to store `ProcessBinary`s after checking credentials.
     proc_binaries: MapCell<&'static mut [Option<ProcessBinary>]>,
-    /// Total available flash for process binaries on this board.
-    ///
-    /// TODO(strict-prov): [unused-flash] This token aliases `flash` and every
-    /// process binary's token. Dynamic process loading reads the whole bank,
-    /// and takes new process binaries from it, through this token. Instead,
-    /// the loader should own only the unused flash, in a pool.
-    flash_bank: ReadOnlyFlashToken,
-    /// Flash memory region to load processes from.
+    /// The pool of unused flash: everything in the board's app flash that
+    /// no process binary, process, or writer owns.
+    bank: FlashBank<'static>,
+    /// The flash the loader has yet to scan for process binaries. At boot
+    /// this starts as all of app flash; whatever is left when the scan ends
+    /// goes into the pool. At runtime it is the flash of a newly written
+    /// binary.
     flash: MapCell<ReadOnlyFlashToken>,
     /// Memory available to assign to applications.
     app_memory: MapCell<*mut [u8]>,
@@ -554,20 +695,15 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
         kernel: &'static Kernel,
         chip: &'static C,
         flash: ReadOnlyFlashToken,
+        flash_pool: &'static mut [Option<ProgrammableFlashToken>],
         app_memory: &'static mut [u8],
         fault_policy: &'static dyn ProcessFaultPolicy,
         storage_policy: &'static dyn ProcessStandardStoragePermissionsPolicy<C, D>,
         policy: &'static dyn AppIdPolicy,
         _capability_management: &dyn ProcessManagementCapability,
+        capability_flash_pool: &dyn FlashPoolCapability,
     ) -> Self {
-        // SAFETY: Dynamic binary storage and the app flash driver both write
-        // this flash, by address. No borrow of a token starts a write, but
-        // nothing yet enforces that a write already in progress completes
-        // before the flash is borrowed. The same was true when these were
-        // `&'static [u8]`.
-        // TODO(strict-prov): [unused-flash] [appflash-take] Remove this alias,
-        // and have both writers hold the token for the range they write.
-        let flash_bank = unsafe { flash.alias() };
+        let bank = FlashBank::new(&flash, flash_pool, capability_flash_pool);
         Self {
             deferred_call: DeferredCall::new(),
             checker,
@@ -577,7 +713,7 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
             proc_binaries: MapCell::new(proc_binaries),
             kernel,
             chip,
-            flash_bank,
+            bank,
             flash: MapCell::new(flash),
             app_memory: MapCell::new(app_memory),
             policy: OptionalCell::new(policy),
@@ -619,6 +755,9 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
             Ok(pb) => match self.checker.check(pb) {
                 Ok(()) => {}
                 Err(e) => {
+                    // TODO(scratch): `check` does not hand the binary back
+                    // on error (only possible if the checker has no policy);
+                    // it is stranded in the checker, and its flash with it.
                     self.get_current_client().map(|client| {
                         client.process_loaded(Err(ProcessLoadError::CheckError(e)));
                     });
@@ -629,6 +768,11 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
                 // These two errors occur when there are no more app binaries in
                 // flash. Now we can move to actually loading process binaries
                 // into full processes.
+
+                // Nothing is left to scan: the rest of flash is unused.
+                if let Some(rest) = self.flash.take() {
+                    self.reclaim_flash(Some(rest));
+                }
 
                 self.state
                     .set(SequentialProcessLoaderMachineState::LoadProcesses);
@@ -666,9 +810,36 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
                 Ok(pb)
             }
 
-            Err((remaining_flash, err)) => {
+            Err((remaining_flash, rejected_flash, err)) => {
                 self.flash.put(remaining_flash);
+                // A TBF object that is not a usable process binary (padding,
+                // disabled, unparsable, ...) is unused flash.
+                self.reclaim_flash(rejected_flash);
                 Err(err)
+            }
+        }
+    }
+
+    /// Put flash that a process binary or process gave up into the pool of
+    /// unused flash.
+    fn reclaim_flash(&self, flash: Option<ReadOnlyFlashToken>) {
+        if let Some(flash) = flash {
+            self.return_unused_flash(flash.into_programmable_internal());
+        }
+    }
+
+    /// Put a range of flash into the pool of unused flash.
+    pub(crate) fn return_unused_flash(&self, flash: ProgrammableFlashToken) {
+        if let Err(flash) = self.bank.insert(flash) {
+            // The pool is full (or the token is from another region). The
+            // token is dropped: the range can never be used again, which is
+            // safe.
+            if config::CONFIG.debug_load_processes {
+                debug!(
+                    "Loading: flash pool full, leaking {:#010X}-{:#010X}",
+                    flash.addr(),
+                    flash.end_addr()
+                );
             }
         }
     }
@@ -704,7 +875,10 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
                 }
 
                 // Go to next ProcessBinary if we cannot load this process.
+                // The binary stays installed in flash, but nothing owns it:
+                // its flash goes to the pool.
                 if !ok_to_load {
+                    self.reclaim_flash(process_binary.into_flash());
                     continue;
                 }
 
@@ -721,6 +895,7 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
                 }
 
                 if !ok_to_load {
+                    self.reclaim_flash(process_binary.into_flash());
                     continue;
                 }
 
@@ -774,8 +949,9 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
                                     }
                                 }
                             }
-                            Err((new_mem, err)) => {
+                            Err((new_mem, flash, err)) => {
                                 self.app_memory.replace(new_mem);
+                                self.reclaim_flash(flash);
                                 if config::CONFIG.debug_load_processes {
                                     debug!("Could not load process: {:?}.", err);
                                 }
@@ -787,6 +963,7 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
                     }
                     Err(()) => {
                         // Nowhere to store the process.
+                        self.reclaim_flash(process_binary.into_flash());
                         self.get_current_client().map(|client| {
                             client.process_loaded(Err(ProcessLoadError::NoProcessSlot));
                         });
@@ -878,350 +1055,41 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
     // DYNAMIC PROCESS LOADING HELPERS
     ////////////////////////////////////////////////////////////////////////////////
 
-    /// Scan the entire flash to populate lists of existing binaries addresses.
-    fn scan_flash_for_process_binaries(
-        &self,
-        flash: &[u8],
-        process_binaries_start_addresses: &mut [usize],
-        process_binaries_end_addresses: &mut [usize],
-    ) -> Result<(), ()> {
-        fn inner_function(
-            flash: &[u8],
-            process_binaries_start_addresses: &mut [usize],
-            process_binaries_end_addresses: &mut [usize],
-        ) -> Result<(), ProcessBinaryError> {
-            let flash_end = flash.as_ptr() as usize + flash.len() - 1;
-            let mut addresses = flash.as_ptr() as usize;
-            let mut index: usize = 0;
-
-            while addresses < flash_end {
-                let flash_offset = addresses - flash.as_ptr() as usize;
-
-                let test_header_slice = flash
-                    .get(flash_offset..flash_offset + 8)
-                    .ok_or(ProcessBinaryError::NotEnoughFlash)?;
-
-                let header = test_header_slice
-                    .try_into()
-                    .or(Err(ProcessBinaryError::NotEnoughFlash))?;
-
-                let (_version, header_length, app_length) =
-                    match tock_tbf::parse::parse_tbf_header_lengths(header) {
-                        Ok((v, hl, el)) => (v, hl, el),
-                        Err(tock_tbf::types::InitialTbfParseError::InvalidHeader(app_length)) => {
-                            (0, 0, app_length)
-                        }
-                        Err(tock_tbf::types::InitialTbfParseError::UnableToParse) => {
-                            return Ok(());
-                        }
-                    };
-
-                let app_flash = flash
-                    .get(flash_offset..flash_offset + app_length as usize)
-                    .ok_or(ProcessBinaryError::NotEnoughFlash)?;
-
-                let app_header = flash
-                    .get(flash_offset..flash_offset + header_length as usize)
-                    .ok_or(ProcessBinaryError::NotEnoughFlash)?;
-
-                let remaining_flash = flash
-                    .get(flash_offset + app_flash.len()..)
-                    .ok_or(ProcessBinaryError::NotEnoughFlash)?;
-
-                // Get the rest of the header. The `remaining_header` variable
-                // will continue to hold the remainder of the header we have
-                // not processed.
-                let remaining_header = app_header
-                    .get(16..)
-                    .ok_or(ProcessBinaryError::NotEnoughFlash)?;
-
-                if remaining_header.len() == 0 {
-                    // This is a padding app.
-                    if config::CONFIG.debug_load_processes {
-                        debug!("Is padding!");
-                    }
-                } else {
-                    // This is an app binary, add it to the pb arrays.
-                    process_binaries_start_addresses[index] = app_flash.as_ptr() as usize;
-                    process_binaries_end_addresses[index] =
-                        app_flash.as_ptr() as usize + app_length as usize;
-
-                    if config::CONFIG.debug_load_processes {
-                        debug!(
-                            "[Metadata] Process binary start address at index {}: {:#010x}, with end_address {:#010x}",
-                            index,
-                            process_binaries_start_addresses[index],
-                            process_binaries_end_addresses[index]
-                        );
-                    }
-                    index += 1;
-                    if index > process_binaries_start_addresses.len() - 1 {
-                        return Err(ProcessBinaryError::NotEnoughFlash);
-                    }
-                }
-                addresses = remaining_flash.as_ptr() as usize;
-            }
-
-            Ok(())
-        }
-
-        inner_function(
-            flash,
-            process_binaries_start_addresses,
-            process_binaries_end_addresses,
-        )
-        .or(Err(()))
-    }
-
-    /// Helper function to find the next potential aligned address for the
-    /// new app with size `app_length` assuming Cortex-M alignment rules.
-    ///
-    /// A zero-length app has no alignment requirement, so `address` is
-    /// returned as is rather than dividing by zero.
-    fn find_next_cortex_m_aligned_address(&self, address: usize, app_length: usize) -> usize {
-        match address.checked_rem(app_length) {
-            None | Some(0) => address,
-            Some(remaining) => address + (app_length - remaining),
-        }
-    }
-
-    /// Function to compute the address for a new app with size `app_size`.
-    fn compute_new_process_binary_address(
-        &self,
-        app_size: usize,
-        process_binaries_start_addresses: &mut [usize],
-        process_binaries_end_addresses: &mut [usize],
-    ) -> usize {
-        let mut start_count = 0;
-        let mut end_count = 0;
-
-        // Remove zeros from addresses in place.
-        for i in 0..process_binaries_start_addresses.len() {
-            if process_binaries_start_addresses[i] != 0 {
-                process_binaries_start_addresses[start_count] = process_binaries_start_addresses[i];
-                start_count += 1;
-            }
-        }
-
-        for i in 0..process_binaries_end_addresses.len() {
-            if process_binaries_end_addresses[i] != 0 {
-                process_binaries_end_addresses[end_count] = process_binaries_end_addresses[i];
-                end_count += 1;
-            }
-        }
-
-        // If there is only one application in flash:
-        if start_count == 1 {
-            let potential_address = self
-                .find_next_cortex_m_aligned_address(process_binaries_end_addresses[0], app_size);
-            return potential_address;
-        }
-
-        // Otherwise, iterate through the sorted start and end addresses to find gaps for the new app.
-        for i in 0..start_count - 1 {
-            let gap_start = process_binaries_end_addresses[i];
-            let gap_end = process_binaries_start_addresses[i + 1];
-
-            // Ensure gap_end is valid (skip zeros - these indicate there are no process binaries).
-            if gap_end == 0 {
-                continue;
-            }
-
-            // If there is a valid gap, i.e., (gap_end > gap_start), check alignment.
-            if gap_end > gap_start {
-                let potential_address =
-                    self.find_next_cortex_m_aligned_address(gap_start, app_size);
-                if potential_address + app_size < gap_end {
-                    return potential_address;
-                }
-            }
-        }
-        // If no gaps found, check after the last app.
-        let last_app_end_address = process_binaries_end_addresses[end_count - 1];
-        self.find_next_cortex_m_aligned_address(last_app_end_address, app_size)
-    }
-
-    /// This function checks if there is a need to pad either before or after
-    /// the new app to preserve the linked list.
-    ///
-    /// When do we pad?
-    ///
-    /// 1. When there is a binary  located in flash after the new app but
-    ///    not immediately after, we need to add padding between the new
-    ///    app and the existing app.
-    /// 2. Due to MPU alignment, the new app may be similarly placed not
-    ///    immediately after an existing process, in that case, we need to add
-    ///    padding between the previous app and the new app.
-    /// 3. If both the above conditions are met, we add both a prepadding and a
-    ///    postpadding.
-    /// 4. If either of these conditions are not met, we don't pad.
-    ///
-    /// Change checks against process binaries instead of processes?
-    fn compute_padding_requirement_and_neighbors(
-        &self,
-        new_app_start_address: usize,
-        app_length: usize,
-        process_binaries_start_addresses: &[usize],
-        process_binaries_end_addresses: &[usize],
-    ) -> (PaddingRequirement, usize, usize) {
-        // The end address of our newly loaded application.
-        let new_app_end_address = new_app_start_address + app_length;
-        // To store the address until which we need to write the padding app.
-        let mut next_app_start_addr = 0;
-        // To store the address from which we need to write the padding app.
-        let mut previous_app_end_addr = 0;
-        let mut padding_requirement: PaddingRequirement = PaddingRequirement::None;
-
-        // We compute the closest neighbor to our app such that:
-        //
-        // 1. If the new app is placed in between two existing binaries, we
-        //    compute the closest located binaries.
-        // 2. Once we compute these values, we determine if we need to write a
-        //    pre pad header, or a post pad header, or both.
-        // 3. If there are no apps after ours in the process binary array, we don't
-        //    do anything.
-
-        // Postpad requirement.
-        if let Some(next_closest_neighbor) = process_binaries_start_addresses
-            .iter()
-            .filter(|&&x| x > new_app_end_address - 1)
-            .min()
-        {
-            // We found the next closest app in flash.
-            next_app_start_addr = *next_closest_neighbor;
-            if next_app_start_addr != 0 {
-                padding_requirement = PaddingRequirement::PostPad;
-            }
-        } else {
-            if config::CONFIG.debug_load_processes {
-                debug!("No App Found after the new app so not adding post padding.");
-            }
-        }
-
-        // Prepad requirement.
-        if let Some(previous_closest_neighbor) = process_binaries_end_addresses
-            .iter()
-            .filter(|&&x| x < new_app_start_address + 1)
-            .max()
-        {
-            // We found the previous closest app in flash.
-            previous_app_end_addr = *previous_closest_neighbor;
-            if new_app_start_address - previous_app_end_addr != 0 {
-                if padding_requirement == PaddingRequirement::PostPad {
-                    padding_requirement = PaddingRequirement::PreAndPostPad;
-                } else {
-                    padding_requirement = PaddingRequirement::PrePad;
-                }
-            }
-        } else {
-            if config::CONFIG.debug_load_processes {
-                debug!("No Previous App Found, so not padding before the new app.");
-            }
-        }
-        (
-            padding_requirement,
-            previous_app_end_addr,
-            next_app_start_addr,
-        )
-    }
-
-    /// This function scans flash, checks for, and returns an address that follows alignment rules given
-    /// an app size of `new_app_size`.
-    fn check_flash_for_valid_address(
-        &self,
-        new_app_size: usize,
-        pb_start_address: &mut [usize],
-        pb_end_address: &mut [usize],
-    ) -> Result<usize, ProcessBinaryError> {
-        let total_flash = &self.flash_bank;
-        let total_flash_start = total_flash.as_ptr() as usize;
-        let total_flash_end = total_flash_start + total_flash.len() - 1;
-
-        let scan = self.flash_bank.with_bytes(|flash| {
-            self.scan_flash_for_process_binaries(flash, pb_start_address, pb_end_address)
-        });
-        match scan {
-            Ok(()) => {
-                if config::CONFIG.debug_load_processes {
-                    debug!("Successfully scanned flash");
-                }
-                let new_app_address = self.compute_new_process_binary_address(
-                    new_app_size,
-                    pb_start_address,
-                    pb_end_address,
-                );
-                if new_app_address + new_app_size - 1 > total_flash_end {
-                    Err(ProcessBinaryError::NotEnoughFlash)
-                } else {
-                    Ok(new_app_address)
-                }
-            }
-            Err(()) => Err(ProcessBinaryError::NotEnoughFlash),
-        }
-    }
-
-    /// Function to check if the object with address `offset` of size `length` lies
-    /// within flash bounds.
-    pub fn check_if_within_flash_bounds(&self, offset: usize, length: usize) -> bool {
-        let flash = &self.flash_bank;
-        let flash_end = flash.as_ptr() as usize + flash.len() - 1;
-
-        (flash_end - offset) >= length
-    }
-
     /// Function to compute an available address for the new application binary.
+    ///
+    /// Only unused flash (the pool) is considered, and it is read through
+    /// the pool's tokens. Returns the address for the new app, whether
+    /// padding apps are needed before and after it, and the bounds of the
+    /// free run it was placed in (where those padding apps start and end).
     pub fn check_flash_for_new_address(
         &self,
         new_app_size: usize,
     ) -> Result<(usize, PaddingRequirement, usize, usize), ProcessBinaryError> {
-        const MAX_PROCS: usize = 10;
-        let mut pb_start_address: [usize; MAX_PROCS] = [0; MAX_PROCS];
-        let mut pb_end_address: [usize; MAX_PROCS] = [0; MAX_PROCS];
-        match self.check_flash_for_valid_address(
-            new_app_size,
-            &mut pb_start_address,
-            &mut pb_end_address,
-        ) {
-            Ok(app_address) => {
-                let (pr, prev_app_addr, next_app_addr) = self
-                    .compute_padding_requirement_and_neighbors(
-                        app_address,
-                        new_app_size,
-                        &pb_start_address,
-                        &pb_end_address,
-                    );
-                let (padding_requirement, previous_app_end_addr, next_app_start_addr) =
-                    (pr, prev_app_addr, next_app_addr);
-                Ok((
-                    app_address,
-                    padding_requirement,
-                    previous_app_end_addr,
-                    next_app_start_addr,
-                ))
-            }
-            Err(e) => Err(e),
-        }
+        let mut best = None;
+        let bank_end = self.bank.end_addr();
+        self.bank.for_each_range(|base, bytes| {
+            find_space_in_unused_range(base, bytes, bank_end, new_app_size, &mut best);
+        });
+        best.ok_or(ProcessBinaryError::NotEnoughFlash)
     }
 
-    /// Function to check if the app binary at address `app_address` is valid.
-    fn check_new_binary_validity(&self, app_address: usize) -> bool {
-        self.flash_bank
-            .with_bytes(|flash| Self::check_binary_validity(flash, app_address))
+    /// Take the token for `[address, address + length)` out of the pool of
+    /// unused flash, to move it to a writer. Until it is returned, or
+    /// becomes a process binary, nothing can borrow that range.
+    pub(crate) fn take_unused_flash(
+        &self,
+        address: usize,
+        length: usize,
+    ) -> Option<ProgrammableFlashToken> {
+        self.bank.take(address, length)
     }
 
-    fn check_binary_validity(flash: &[u8], app_address: usize) -> bool {
+    fn check_binary_validity(tbf: &[u8]) -> bool {
         // Pass the first eight bytes of the tbfheader to parse out the
-        // length of the tbf header and app. We then use those values to see
-        // if we have enough flash remaining to parse the remainder of the
-        // header.
-        let binary_header = match flash.get(app_address..app_address + 8) {
-            Some(slice) if slice.len() == 8 => slice,
-            _ => return false, // Ensure exactly 8 bytes are available
-        };
-
-        let binary_header_array: &[u8; 8] = match binary_header.try_into() {
-            Ok(arr) => arr,
-            Err(_) => return false,
+        // length of the tbf header and app.
+        let binary_header_array: &[u8; 8] = match tbf.get(0..8).and_then(|s| s.try_into().ok()) {
+            Some(arr) => arr,
+            None => return false,
         };
 
         match tock_tbf::parse::parse_tbf_header_lengths(binary_header_array) {
@@ -1231,67 +1099,54 @@ impl<'a, C: Chip, D: ProcessStandardDebug> SequentialProcessLoaderMachine<'a, C,
         }
     }
 
-    /// Function to start loading the new application at address `app_address` with size
-    /// `app_size`.
-    pub fn load_new_process_binary(
+    /// Function to start loading the new application stored in `flash`,
+    /// which dynamic binary storage took from the pool of unused flash and
+    /// wrote.
+    ///
+    /// On error, the flash goes back into the pool.
+    pub(crate) fn load_new_process_binary(
         &self,
-        app_address: usize,
-        app_size: usize,
+        flash: ProgrammableFlashToken,
     ) -> Result<(), ProcessLoadError> {
-        let process_address = app_address - self.flash_bank.as_ptr() as usize;
-        // SAFETY: As for `flash_bank`, in `new`.
-        // TODO(strict-prov): [unused-flash] The new process binary's token
-        // should come from the pool of unused flash.
-        let process_flash = unsafe { self.flash_bank.alias() }
-            .split_at(process_address)
-            .ok()
-            .and_then(|(_, rest)| rest.split_at(app_size).ok())
-            .map(|(flash, _)| flash);
-        let result = self.check_new_binary_validity(process_address);
-        match result {
-            true => {
-                if let Some(flash) = process_flash {
-                    self.flash.replace(flash);
-                } else {
-                    return Err(ProcessLoadError::BinaryError(
-                        ProcessBinaryError::TbfHeaderNotFound,
-                    ));
-                }
-
-                self.state
-                    .set(SequentialProcessLoaderMachineState::DiscoverProcessBinaries);
-
-                self.run_mode
-                    .set(SequentialProcessLoaderMachineRunMode::RuntimeMode);
-                // Start an asynchronous flow so we can issue a callback on error.
-                self.deferred_call.set();
-
-                Ok(())
-            }
-            false => Err(ProcessLoadError::BinaryError(
-                ProcessBinaryError::TbfHeaderNotFound,
-            )),
+        // The loader has one scan cursor. Do not disturb a scan in progress.
+        if self.state.is_some() || self.flash.is_some() {
+            self.return_unused_flash(flash);
+            return Err(ProcessLoadError::InternalError);
         }
+        if !flash.with_bytes(Self::check_binary_validity) {
+            self.return_unused_flash(flash);
+            return Err(ProcessLoadError::BinaryError(
+                ProcessBinaryError::TbfHeaderNotFound,
+            ));
+        }
+
+        // The loader scans this range as it scans all of flash at boot.
+        self.flash.replace(flash.into_read_only());
+
+        self.state
+            .set(SequentialProcessLoaderMachineState::DiscoverProcessBinaries);
+
+        self.run_mode
+            .set(SequentialProcessLoaderMachineRunMode::RuntimeMode);
+        // Start an asynchronous flow so we can issue a callback on error.
+        self.deferred_call.set();
+
+        Ok(())
     }
 
-    /// Function to return the size of an application with a specified handle `app_handle`.
+    /// Function to return the size of the TBF object at address `app_handle`
+    /// in unused flash, such as the binary of a process that was unloaded.
     pub fn fetch_application_binary_size(
         &self,
         app_handle: usize,
     ) -> Result<u32, ProcessBinaryError> {
-        self.flash_bank
-            .with_bytes(|flash| Self::binary_size(flash, app_handle))
+        self.bank
+            .with_bytes_at(app_handle, 8, Self::binary_size)
+            .unwrap_or(Err(ProcessBinaryError::NotEnoughFlash))
     }
 
-    fn binary_size(flash: &[u8], app_handle: usize) -> Result<u32, ProcessBinaryError> {
-        let application_binary_address = app_handle - flash.as_ptr().addr();
-
-        // Might want to verify if the app is valid with check_new_binary_validity() either here, or before returning the size
-        let test_header_slice = flash
-            .get(application_binary_address..application_binary_address + 8)
-            .ok_or(ProcessBinaryError::NotEnoughFlash)?;
-
-        let header = test_header_slice
+    fn binary_size(header: &[u8]) -> Result<u32, ProcessBinaryError> {
+        let header = header
             .try_into()
             .or(Err(ProcessBinaryError::NotEnoughFlash))?;
 
@@ -1388,6 +1243,7 @@ impl<C: Chip, D: ProcessStandardDebug> crate::process_checker::ProcessCheckerMac
                         });
                     }
                     None => {
+                        self.reclaim_flash(process_binary.into_flash());
                         self.get_current_client().map(|client| {
                             client.process_loaded(Err(ProcessLoadError::NoProcessSlot));
                         });
@@ -1402,6 +1258,9 @@ impl<C: Chip, D: ProcessStandardDebug> crate::process_checker::ProcessCheckerMac
                         e
                     );
                 }
+                // The binary stays in flash, but is not loaded: its flash is
+                // unused.
+                self.reclaim_flash(process_binary.into_flash());
                 // Signal error and call try next
                 self.get_current_client().map(|client| {
                     client.process_loaded(Err(ProcessLoadError::CheckError(e)));
